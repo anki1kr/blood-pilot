@@ -1,0 +1,5 @@
+Package {
+    name: "blood_agent"
+    version: "1.0.0"
+    entry: "blood_agent.main"
+}

@@ -1,0 +1,6 @@
+[
+  {"op":"new","url":"https://quotes.toscrape.com/"},
+  {"op":"click","selector":"li.next a","label":"Next page"},
+  {"op":"wait","selector":"li.previous"},
+  {"op":"scrape","selector":".quote","fields":{"author":".author","tags":".tags"}}
+]

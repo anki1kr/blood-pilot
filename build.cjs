@@ -1,0 +1,6 @@
+const fs=require('node:fs')
+const read=name=>fs.readFileSync(name,'utf8').replaceAll('\r','')
+const js=read('page.js')
+const script=read('transport.ps1').replace('__JS__',()=> "@'\n"+js+"\n'@")
+const esc=s=>JSON.stringify(s).replaceAll("$",()=> "$$")
+fs.writeFileSync('transport.blood','namespace blood_agent\nfn transport() -> str { '+esc(script)+' }\nfn page_js() -> str { '+esc(js)+' }\n')
