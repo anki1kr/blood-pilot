@@ -1,0 +1,986 @@
+namespace blood_agent
+
+// Plan engine shared by `task PORT`, the `task brave` bridge and the MCP server.
+
+// a frame from another site: page.js runs inside it, in its own session (`sid`) or JavaScript world (`ctx`)
+pub struct Frame {
+    id: str,
+    // the frame element's ref, and the frame that element is in (-1: the page)
+    owner: str,
+    parent: i64,
+    sid: str,
+    ctx: u64,
+}
+
+// the @e numbers handed out by one frame
+pub struct Span {
+    lo: u64,
+    hi: u64,
+    frame: i64,
+}
+
+pub struct Session {
+    rx: std.bytes.Bytes,
+    owned: Vec<str>,
+    marker: str,
+    brave: bool,
+    // long-lived modes keep snapshot refs between calls
+    persistent: bool,
+    seq: u64 = 0,
+    sid: str = "",
+    current: str = "",
+    drew: bool = false,
+    dead: bool = false,
+    // the attached tab stopped answering (open dialog, busy loop): skip cleanup on it until it answers
+    stuck: bool = false,
+    // serving an AI agent (MCP): settle after actions, follow new tabs, answer with the page
+    agent: bool,
+    // dialogs answered and tabs opened since the last reply
+    notes: Vec<str>,
+    // page targets that existed before the last click or key press
+    before: Vec<str>,
+    accept: bool = false,
+    loading: bool = false,
+    acted: bool = false,
+    prev: str = "",
+    // highest @e number handed out, so numbers are never reused on the next document
+    refs: u64 = 0,
+    frames: Vec<Frame>,
+    spans: Vec<Span>,
+    // frame the last action went to, -1 for the page
+    acted_in: i64 = -1,
+    // the page moved to another document, so every frame link is void
+    moved: bool = false,
+    // fetch/XHR requests the page has started and not finished since the last action
+    watching: bool = false,
+    inflight: Vec<str>,
+    // screen size asked for, as setDeviceMetricsOverride parameters; it ends with the tab's session
+    view: str = "",
+    touch: bool = false,
+    // collecting what the page wrote to its console
+    hearing: bool = false,
+    heard: Vec<str>,
+}
+
+// one error or warning, "" for anything else
+fn console_line(msg: std.json.Value, method: str) -> str {
+    let p = msg.get("params") catch { NotFound { .. } => std.json.Value.Null }
+    if (method == "Runtime.exceptionThrown") {
+        let d = p.get("exceptionDetails") catch { NotFound { .. } => std.json.Value.Null }
+        let ex = d.get("exception") catch { NotFound { .. } => std.json.Value.Null }
+        let said = j_str(ex, "description")
+        if (said.len() == 0) { said = j_str(d, "text") }
+        let end = said.find("\n") catch { NotFound { .. } => said.len() }
+        return "error: uncaught ${said[0..end]} (${j_str(d, "url")}:${j_u64(d, "lineNumber") + 1})"
+    }
+    if (method == "Log.entryAdded") {
+        let e = p.get("entry") catch { NotFound { .. } => std.json.Value.Null }
+        let level = j_str(e, "level")
+        if (level != "error" && level != "warning") { return "" }
+        return "${level}: ${j_str(e, "text")} (${j_str(e, "url")})"
+    }
+    if (method != "Runtime.consoleAPICalled") { return "" }
+    let kind = j_str(p, "type")
+    if (kind != "error" && kind != "warning" && kind != "assert") { return "" }
+    let args = p.get("args") catch { NotFound { .. } => std.json.Value.Null }
+    let out = "${kind}:"
+    for i in 0..args.len() {
+        let a = args.at(i) catch { _ => std.json.Value.Null }
+        let v = a.get("value") catch { NotFound { .. } => std.json.Value.Null }
+        let t = if (v.is_str()) { (v.as_str() ?? "").clone() } else if (v.is_null()) { j_str(a, "description") } else { v.encode() }
+        out.push(" ${t}")
+    }
+    out
+}
+
+// an unhandled alert/confirm/prompt blocks the tab, so it is answered as it opens: dismissed unless asked
+fn on_event(fd: std.os.Fd, mut s: Session, msg: std.json.Value) needs { std.sys.Net } fails { std.sys.IoError } {
+    let method = j_str(msg, "method")
+    if (method == "Page.javascriptDialogOpening") {
+        let p = msg.get("params") catch { NotFound { .. } => std.json.Value.Null }
+        s.seq += 1
+        let sid = quote(j_str(msg, "sessionId"))
+        let yes = s.accept
+        let frame = "{\"id\":${s.seq},\"method\":\"Page.handleJavaScriptDialog\",\"params\":{\"accept\":${yes}},\"sessionId\":${sid}}"
+        ws_send_masked(fd, 1u8, std.bytes.of_str(frame).view_of())?
+        let kind = j_str(p, "type")
+        let said = j_str(p, "message")
+        let verdict = if (yes) { "accepted" } else { "dismissed (repeat the step with dialog:\"accept\" to accept)" }
+        s.notes.push("dialog ${kind} \"${said}\" ${verdict}")
+    } else if (method == "Page.frameStartedLoading" || method == "Page.frameStoppedLoading") {
+        let p = msg.get("params") catch { NotFound { .. } => std.json.Value.Null }
+        // a page target's main frame has the target's id
+        if (j_str(p, "frameId") == s.current) { s.loading = method == "Page.frameStartedLoading" }
+    } else if (method == "Page.frameNavigated") {
+        let p = msg.get("params") catch { NotFound { .. } => std.json.Value.Null }
+        let f = p.get("frame") catch { NotFound { .. } => std.json.Value.Null }
+        if (j_str(f, "id") == s.current) { s.moved = true }
+    } else if (s.hearing) {
+        let line = console_line(msg, method)
+        if (line.len() > 0 && s.heard.len() < 50) { s.heard.push(line) }
+    } else if (s.watching && method.starts_with("Network.")) {
+        let p = msg.get("params") catch { NotFound { .. } => std.json.Value.Null }
+        let rid = j_str(p, "requestId")
+        let kind = j_str(p, "type")
+        if (method == "Network.requestWillBeSent" && (kind == "XHR" || kind == "Fetch")) {
+            s.inflight.push(rid)
+        } else if (method == "Network.loadingFinished" || method == "Network.loadingFailed") {
+            s.inflight.retain { r => r != rid }
+        }
+    }
+}
+
+fn cdp_call(fd: std.os.Fd, mut s: Session, method: str, params: str, sid: str) -> std.json.Value needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, std.json.Bad, NotFound } {
+    s.seq += 1
+    let want = s.seq
+    let m = quote(method)
+    let frame = if (sid.len() > 0) {
+        let q = quote(sid)
+        "{\"id\":${want},\"method\":${m},\"params\":${params},\"sessionId\":${q}}"
+    } else {
+        "{\"id\":${want},\"method\":${m},\"params\":${params}}"
+    }
+    let reply = std.json.Value.Null
+    try {
+        ws_send_masked(fd, 1u8, std.bytes.of_str(frame).view_of())?
+        while (true) {
+            let parsed = std.json.Value.parse(ws_recv_text(fd, mut s.rx)?)?
+            let hit = match parsed.get_view("id") {
+                .Some(v) => (v.as_u64() ?? 0) == want,
+                .None => false,
+            }
+            if (hit) {
+                if (sid.len() > 0 && sid == s.sid) { s.stuck = false }
+                reply = move parsed
+                break
+            }
+            on_event(fd, mut s, parsed)?
+        }
+    } catch {
+        std.sys.IoError { kind, path } => {
+            // a timeout leaves the link usable: the late reply is skipped by its id
+            if (kind is .TimedOut) {
+                s.stuck = true
+                fail std.sys.io(.TimedOut, "${method}: no reply in 30s (is a dialog open on the page?)")
+            }
+            s.dead = true
+            fail std.sys.IoError { kind: kind, path: "browser connection lost during ${method}: ${path}" }
+        },
+        std.Malformed { .. } => {
+            s.dead = true
+            fail std.sys.io(.Other { code: 0 }, "${method}: unreadable reply from the browser")
+        },
+        std.json.Bad { .. } => {
+            s.dead = true
+            fail std.sys.io(.Other { code: 0 }, "${method}: unreadable reply from the browser")
+        },
+    }
+    match reply.get_view("error") {
+        .Some(e) => {
+            let msg = j_str(e, "message")
+            fail std.sys.io(.Other { code: 0 }, "${method}: ${msg}")
+        },
+        .None => {},
+    }
+    reply.get("result")?
+}
+
+fn page_eval(fd: std.os.Fd, mut s: Session, expr: str) -> std.json.Value needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, std.json.Bad, NotFound } {
+    eval_at(fd, mut s, -1, expr)?
+}
+
+fn frame_sid(s: Session, frame: i64) -> str {
+    if (frame < 0) { return s.sid.clone() }
+    s.frames[frame.to_u64()].sid.clone()
+}
+
+// extra Runtime.evaluate parameter that selects the frame's JavaScript world
+fn world(s: Session, frame: i64) -> str {
+    if (frame < 0) { return "" }
+    let ctx = s.frames[frame.to_u64()].ctx
+    if (ctx == 0) { return "" }
+    ",\"contextId\":${ctx}"
+}
+
+fn eval_at(fd: std.os.Fd, mut s: Session, frame: i64, expr: str) -> std.json.Value needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, std.json.Bad, NotFound } {
+    let eq = quote(expr)
+    let sid = frame_sid(s, frame)
+    let w = world(s, frame)
+    let res = cdp_call(fd, mut s, "Runtime.evaluate", "{\"expression\":${eq},\"awaitPromise\":true,\"returnByValue\":true${w}}", sid)?
+    match res.get_view("exceptionDetails") {
+        .Some(ed) => {
+            let ex_v = ed.get("exception") catch { NotFound { .. } => std.json.Value.Null }
+            let desc = j_str(ex_v, "description")
+            let text = j_str(ed, "text")
+            let msg = if (desc.len() > 0) { desc } else if (text.len() > 0) { text } else { "js exception" }
+            let end = msg.find("\n") catch { NotFound { .. } => msg.len() }
+            let line = msg[0..end].clone()
+            if (line.starts_with("Error: ")) { line = line[7..line.len()].clone() }
+            fail std.sys.io(.Other { code: 0 }, line)
+        },
+        .None => {},
+    }
+    let val = res.get("result")?
+    val.get("value") catch { NotFound { .. } => std.json.Value.Null }
+}
+
+fn try_eval(fd: std.os.Fd, mut s: Session, expr: str) needs { std.sys.Net, std.tasks.Tasks } {
+    let _ = page_eval(fd, mut s, expr) catch { _ => std.json.Value.Null }
+}
+
+// removes the cursor and pill; `leaving` also drops the [BP] title badge
+fn clear_marks(fd: std.os.Fd, mut s: Session, leaving: bool) needs { std.sys.Net, std.tasks.Tasks } {
+    if (s.sid.len() == 0 || s.dead || s.stuck) { return }
+    let m = s.marker.clone()
+    let js = "document.getElementById('${m}')?.remove();document.getElementById('${m}-pill')?.remove();"
+    if (leaving && s.brave) { js.push("if(document.title.startsWith('[BP] '))document.title=document.title.slice(5);") }
+    if (leaving && !s.persistent) { js.push("delete window['${m}']") }
+    try_eval(fd, mut s, js)
+    s.drew = false
+}
+
+fn badge(fd: std.os.Fd, mut s: Session) needs { std.sys.Net, std.tasks.Tasks } {
+    if (s.brave && s.sid.len() > 0 && !s.dead && !s.stuck) {
+        try_eval(fd, mut s, "if(!document.title.startsWith('[BP] '))document.title='[BP] '+document.title")
+    }
+}
+
+fn detach(fd: std.os.Fd, mut s: Session) needs { std.sys.Net, std.tasks.Tasks } {
+    if (s.sid.len() == 0) { return }
+    clear_marks(fd, mut s, true)
+    let q = quote(s.sid)
+    // the tab may already be gone (failure cleanup, or closed by hand)
+    let _ = cdp_call(fd, mut s, "Target.detachFromTarget", "{\"sessionId\":${q}}", "") catch { _ => std.json.Value.Null }
+    drop_frames(fd, mut s)
+    s.sid = ""
+}
+
+fn drop_frames(fd: std.os.Fd, mut s: Session) needs { std.sys.Net, std.tasks.Tasks } {
+    for k in 0..s.frames.len() {
+        if (s.frames[k].ctx > 0 || s.frames[k].sid.len() == 0) { continue }
+        let q = quote(s.frames[k].sid.clone())
+        let _ = cdp_call(fd, mut s, "Target.detachFromTarget", "{\"sessionId\":${q}}", "") catch { _ => std.json.Value.Null }
+    }
+    s.frames = Vec.new<Frame>()
+    s.spans = Vec.new<Span>()
+    s.acted_in = -1
+}
+
+// -1 for the page itself
+fn frame_of(s: Session, selector: str) -> i64 {
+    if (!selector.starts_with("@e")) { return -1 }
+    let n = std.num.parse_u64(selector[2..selector.len()]) ?? 0
+    for k in 0..s.spans.len() {
+        if (n >= s.spans[k].lo && n <= s.spans[k].hi) { return s.spans[k].frame }
+    }
+    -1
+}
+
+// finds the frame behind the element `owner` and gets a place to run page.js in it
+fn open_frame(fd: std.os.Fd, mut s: Session, owner: str, parent: i64) -> i64 needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, std.json.Bad, NotFound } {
+    let n = owner[2..owner.len()].clone()
+    let psid = frame_sid(s, parent)
+    let w = world(s, parent)
+    let el = cdp_call(fd, mut s, "Runtime.evaluate", "{\"expression\":\"window['${s.marker}'].refs[${n}]\"${w}}", psid.clone())?.get("result")?
+    let oid = quote(j_str(el, "objectId"))
+    let node = cdp_call(fd, mut s, "DOM.describeNode", "{\"objectId\":${oid}}", psid.clone())?.get("node")?
+    let id = j_str(node, "frameId")
+    if (id.len() == 0) { fail std.sys.io(.Other { code: 0 }, "no frame") }
+    let known: i64 = -1
+    for k in 0..s.frames.len() {
+        if (s.frames[k].id == id) { known = k.to_i64() }
+    }
+    // a frame in its own process is a separate target; its session outlives its documents
+    let infos = page_targets(fd, mut s)?
+    let apart = false
+    for j in 0..infos.len() {
+        if (j_str(infos.at(j)?, "targetId") == id) { apart = true }
+    }
+    let sid = psid
+    let ctx: u64 = 0
+    if (apart) {
+        if (known >= 0 && s.frames[known.to_u64()].ctx == 0) {
+            sid = s.frames[known.to_u64()].sid.clone()
+        } else {
+            let tq = quote(id)
+            sid = j_str(cdp_call(fd, mut s, "Target.attachToTarget", "{\"targetId\":${tq},\"flatten\":true}", "")?, "sessionId")
+        }
+    } else {
+        let fq = quote(id)
+        let made = cdp_call(fd, mut s, "Page.createIsolatedWorld", "{\"frameId\":${fq},\"worldName\":\"blood-pilot\"}", sid.clone())?
+        ctx = j_u64(made, "executionContextId")
+    }
+    let link = Frame { id: id, owner: owner.clone(), parent: parent, sid: sid, ctx: ctx }
+    if (known >= 0) {
+        s.frames[known.to_u64()] = move link
+        return known
+    }
+    s.frames.push(move link)
+    s.frames.len().to_i64() - 1
+}
+
+// replaces each "[cross-origin frame @eN: url]" line with what that frame shows
+fn fill_frames(fd: std.os.Fd, mut s: Session, step: std.json.Value, text: str, parent: i64, depth: u64) -> str needs { std.sys.Net, std.tasks.Tasks } {
+    let mark = "[cross-origin frame "
+    let out = ""
+    let at: u64 = 0
+    let room: u64 = if (j_str(step, "selector").len() > 0) { 12000 } else { 2000 }
+    for _i in 0..6 {
+        let from = text.find_from(mark, at) catch { _ => text.len() }
+        if (from >= text.len()) { break }
+        let end = text.find_from("]", from) catch { _ => text.len() - 1 }
+        let colon = text.find_from(":", from) catch { _ => end }
+        let owner = text[from + mark.len()..colon].clone()
+        out.push(text[at..from])
+        at = end + 1
+        let inside = ""
+        let seen = false
+        if (depth < 3) {
+            try {
+                let f = open_frame(fd, mut s, owner.clone(), parent)?
+                let base = s.refs
+                let look = "(${page_js()})({...${step.encode()},op:'snapshot',selector:undefined,inner:true,max:${room}},'${s.marker}',${base})"
+                inside = (eval_at(fd, mut s, f, look)?.as_str() ?? "").clone()
+                let top = eval_at(fd, mut s, f, "window['${s.marker}'].n")?.as_u64() ?? base
+                if (top > base) {
+                    s.spans.push(Span { lo: base + 1, hi: top, frame: f })
+                    s.refs = top
+                }
+                inside = fill_frames(fd, mut s, step, inside, f, depth + 1)
+                seen = true
+            } catch {
+                _ => {},
+            }
+        }
+        if (!seen) {
+            out.push(text[from..end])
+            out.push(", not readable]")
+        } else if (inside.len() > 0) {
+            out.push("[frame ")
+            out.push(text[from + mark.len()..end + 1])
+            out.push("\n${inside}\n[end of frame ${owner}]")
+        } else {
+            out.push("[frame ")
+            out.push(text[from + mark.len()..end + 1])
+        }
+    }
+    out.push(text[at..text.len()])
+    out
+}
+
+// a point in a frame, in page coordinates: `pt` goes out through every frame element around it
+fn to_page(fd: std.os.Fd, mut s: Session, step: std.json.Value, frame: i64, x: str, y: str) -> (str, str) needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, std.json.Bad, NotFound } {
+    let px = x.clone()
+    let py = y.clone()
+    let f = frame
+    while (f >= 0) {
+        let owner = quote(s.frames[f.to_u64()].owner.clone())
+        let up = s.frames[f.to_u64()].parent
+        let js = "(${page_js()})({...${step.encode()},label:${step.encode()}.label||${step.encode()}.op,op:'framebox',selector:${owner},x:${px},y:${py}},'${s.marker}',${s.refs})"
+        let pt = std.json.Value.parse(eval_at(fd, mut s, up, js)?.as_str() ?? "{}")?
+        px = pt.get("x")?.encode()
+        py = pt.get("y")?.encode()
+        f = up
+    }
+    (px, py)
+}
+
+// counts the page's own fetch/XHR requests until settle(), so the reply shows what they brought
+fn watch(fd: std.os.Fd, mut s: Session, frame: i64) needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, std.json.Bad, NotFound } {
+    if (!s.agent) { return }
+    s.acted_in = frame
+    s.inflight = Vec.new<str>()
+    let sid = s.sid.clone()
+    let _ = cdp_call(fd, mut s, "Network.enable", "{\"maxTotalBufferSize\":0,\"maxResourceBufferSize\":0}", sid)?
+    if (frame >= 0) {
+        let fsid = frame_sid(s, frame)
+        let _ = cdp_call(fd, mut s, "Network.enable", "{\"maxTotalBufferSize\":0,\"maxResourceBufferSize\":0}", fsid) catch { _ => std.json.Value.Null }
+    }
+    s.watching = true
+}
+
+fn unwatch(fd: std.os.Fd, mut s: Session) needs { std.sys.Net, std.tasks.Tasks } {
+    if (!s.watching) { return }
+    s.watching = false
+    let sid = s.sid.clone()
+    if (sid.len() == 0 || s.dead || s.stuck) { return }
+    let _ = cdp_call(fd, mut s, "Network.disable", "{}", sid) catch { _ => std.json.Value.Null }
+    if (s.acted_in >= 0) {
+        let fsid = frame_sid(s, s.acted_in)
+        let _ = cdp_call(fd, mut s, "Network.disable", "{}", fsid) catch { _ => std.json.Value.Null }
+    }
+}
+
+fn close_tab(fd: std.os.Fd, mut s: Session, id: str) needs { std.sys.Net, std.tasks.Tasks } {
+    let q = quote(id)
+    let _ = cdp_call(fd, mut s, "Target.closeTarget", "{\"targetId\":${q}}", "") catch { _ => std.json.Value.Null }
+    s.owned.retain { t => t != id }
+    if (s.current == id) {
+        s.current = ""
+        s.sid = ""
+    }
+}
+
+fn page_targets(fd: std.os.Fd, mut s: Session) -> std.json.Value needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, std.json.Bad, NotFound } {
+    let res = cdp_call(fd, mut s, "Target.getTargets", "{}", "")?
+    res.get("targetInfos")?
+}
+
+// `use` with a URL wants exactly one match; `active` wants the focused tab, else the last one
+fn pick_tab(fd: std.os.Fd, mut s: Session, op: str, want_url: str) -> str needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, std.json.Bad, NotFound } {
+    let infos = page_targets(fd, mut s)?
+    let by_url = op == "use" && want_url.len() > 0
+    let found = ""
+    let count: u64 = 0
+    let near = ""
+    let nears: u64 = 0
+    let last = ""
+    for j in 0..infos.len() {
+        let info = infos.at(j)?
+        if (j_str(info, "type") != "page") { continue }
+        let tid = j_str(info, "targetId")
+        last = tid.clone()
+        if (by_url) {
+            let open_url = j_str(info, "url")
+            if (open_url == want_url) {
+                found = tid.clone()
+                count += 1
+            } else if (open_url.replace("https://", "http://") == want_url.replace("https://", "http://")) {
+                // a site that moved the page to https is still the page that was asked for
+                near = tid.clone()
+                nears += 1
+            }
+        } else {
+            let focused = false
+            try {
+                let tq = quote(tid)
+                let a = cdp_call(fd, mut s, "Target.attachToTarget", "{\"targetId\":${tq},\"flatten\":true}", "")?
+                let tsid = j_str(a, "sessionId")
+                let keep = s.sid.clone()
+                s.sid = tsid.clone()
+                let f = page_eval(fd, mut s, "document.hasFocus()") catch { _ => std.json.Value.Null }
+                s.sid = keep
+                focused = f.as_bool() ?? false
+                let tsq = quote(tsid)
+                let _ = cdp_call(fd, mut s, "Target.detachFromTarget", "{\"sessionId\":${tsq}}", "")?
+            } catch {
+                _ => { focused = false },
+            }
+            if (focused) { return tid }
+        }
+    }
+    if (by_url) {
+        if (count == 0 && nears == 1) { return near }
+        if (count != 1) { fail std.sys.io(.Other { code: 0 }, "Need exactly one matching tab") }
+        return found
+    }
+    if (last.len() == 0) { fail std.sys.io(.Other { code: 0 }, "No open page tab found") }
+    last
+}
+
+// the page is loaded, or was parsed 3 s ago and only waits for a slow image or script (a tracker can hang for minutes)
+fn loaded() -> str {
+    "(document.readyState==='complete'||(document.readyState==='interactive'&&performance.now()-(performance.getEntriesByType('navigation')[0]?.domInteractive??performance.now())>3000))"
+}
+
+// polls until `expr` is true; evaluate errors while the document is being replaced are expected
+fn wait_true(fd: std.os.Fd, mut s: Session, expr: str) -> bool needs { std.sys.Net, std.tasks.Tasks, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad, NotFound } {
+    for _p in 0..500 {
+        let ready = false
+        try {
+            let v = page_eval(fd, mut s, expr)?
+            ready = v.as_bool() ?? false
+        } catch {
+            std.sys.IoError { kind, path } => {
+                if (!(path.contains("context") || path.contains("navigat"))) { fail std.sys.IoError { kind: kind, path: path.clone() } }
+            },
+            _ => ?,
+        }
+        if (ready) { return true }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    false
+}
+
+fn navigate(fd: std.os.Fd, mut s: Session, url: str, ready_expr: str) needs { std.sys.Net, std.tasks.Tasks, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad, NotFound } {
+    let uq = quote(url)
+    let sid = s.sid.clone()
+    let res = cdp_call(fd, mut s, "Page.navigate", "{\"url\":${uq}}", sid)?
+    let et = j_str(res, "errorText")
+    if (et.len() > 0) { fail std.sys.io(.Other { code: 0 }, et) }
+    if (!(wait_true(fd, mut s, ready_expr)?)) { fail std.sys.io(.TimedOut, "Navigation timeout") }
+    s.loading = false
+}
+
+fn mouse(fd: std.os.Fd, mut s: Session, kind: str, x: str, y: str) needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, std.json.Bad, NotFound } {
+    let sid = s.sid.clone()
+    let button = if (kind == "hover") { "" } else { ",\"button\":\"left\",\"clickCount\":1" }
+    let ty = if (kind == "hover") { "mouseMoved" } else { kind.clone() }
+    let _ = cdp_call(fd, mut s, "Input.dispatchMouseEvent", "{\"type\":\"${ty}\",\"x\":${x},\"y\":${y}${button}}", sid)?
+}
+
+// moves the pointer until the target's own frame feels it. Right after a scroll the browser still sends the mouse
+// to the frame that was at this place before, and a press there with a release here is no click
+fn aim(fd: std.os.Fd, mut s: Session, frame: i64, x: str, y: str) needs { std.sys.Net, std.tasks.Tasks, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad, NotFound } {
+    for _i in 0..12 {
+        mouse(fd, mut s, "hover", x.clone(), y.clone())?
+        // no answer: the page is going away, and the step itself will say so
+        let near = eval_at(fd, mut s, frame, "window['${s.marker}']?.near??true") catch { _ => std.json.Value.Null }
+        if (near.as_bool() ?? true) { return }
+        std.sys.Clock.sleep(std.time.millis(16))
+    }
+}
+
+// takes width/height/mobile/scale from a step; up to 600 wide is a phone unless the step says otherwise
+fn set_view(mut s: Session, step: std.json.Value) {
+    let w = j_u64(step, "width")
+    if (w == 0) {
+        s.view = ""
+        s.touch = false
+        return
+    }
+    let h = j_u64(step, "height")
+    if (h == 0) { h = if (w <= 600) { 844 } else { 800 } }
+    let scale = j_u64(step, "scale")
+    if (scale == 0) { scale = 1 }
+    s.touch = if (step.get_view("mobile") is .Some) { j_bool(step, "mobile") } else { w <= 600 }
+    s.view = "{\"width\":${w},\"height\":${h},\"deviceScaleFactor\":${scale},\"mobile\":${s.touch}}"
+}
+
+fn apply_view(fd: std.os.Fd, mut s: Session) needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, std.json.Bad, NotFound } {
+    let sid = s.sid.clone()
+    if (s.view.len() > 0) {
+        let v = s.view.clone()
+        let _ = cdp_call(fd, mut s, "Emulation.setDeviceMetricsOverride", v, sid.clone())?
+    } else {
+        let _ = cdp_call(fd, mut s, "Emulation.clearDeviceMetricsOverride", "{}", sid.clone())?
+    }
+    let touch = s.touch
+    let _ = cdp_call(fd, mut s, "Emulation.setTouchEmulationEnabled", "{\"enabled\":${touch}}", sid)?
+}
+
+fn attach(fd: std.os.Fd, mut s: Session, id: str) needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, std.json.Bad, NotFound } {
+    s.current = id.clone()
+    let cq = quote(id)
+    let at = cdp_call(fd, mut s, "Target.attachToTarget", "{\"targetId\":${cq},\"flatten\":true}", "")?
+    s.sid = j_str(at, "sessionId")
+    s.stuck = false
+    s.loading = false
+    let sid = s.sid.clone()
+    let _ = cdp_call(fd, mut s, "Page.enable", "{}", sid)?
+    let _ = cdp_call(fd, mut s, "Target.activateTarget", "{\"targetId\":${cq}}", "")?
+    // a tab the user opened keeps its own size until a step asks
+    if (s.view.len() > 0 && owns(s, id.clone())) { apply_view(fd, mut s)? }
+    badge(fd, mut s)
+}
+
+fn pt_num(t: str) -> f64 {
+    let v = std.json.Value.parse(t) catch { _ => std.json.Value.Null }
+    v.as_f64() ?? 0.0
+}
+
+fn owns(s: Session, id: str) -> bool {
+    for k in 0..s.owned.len() {
+        if (s.owned[k] == id) { return true }
+    }
+    false
+}
+
+fn page_ids(fd: std.os.Fd, mut s: Session) -> Vec<str> needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, std.json.Bad, NotFound } {
+    let infos = page_targets(fd, mut s)?
+    let ids = Vec.new<str>()
+    for j in 0..infos.len() {
+        let info = infos.at(j)?
+        if (j_str(info, "type") == "page") { ids.push(j_str(info, "targetId")) }
+    }
+    ids
+}
+
+// after an action: wait until a navigation it started has loaded and the DOM is quiet, then follow a new tab
+fn settle(fd: std.os.Fd, mut s: Session) needs { std.sys.Net, std.tasks.Tasks, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad, NotFound } {
+    if (!s.acted) { return }
+    s.acted = false
+    let quiet = "new Promise(r=>{let t;const done=()=>{o.disconnect();r(1)},calm=()=>{clearTimeout(t);t=setTimeout(done,80)},o=new MutationObserver(calm);o.observe(document,{subtree:true,childList:true,attributes:true,characterData:true});${loaded()}?calm():addEventListener('load',calm,{once:true});setTimeout(done,2000)})"
+    let began = std.perf.now_ns()
+    for _i in 0..60 {
+        let done = false
+        try {
+            let _ = page_eval(fd, mut s, quiet.clone())?
+            done = !s.loading
+            // still loading after 3 s: go on once the new page is readable
+            if (!done && std.perf.now_ns() - began > 3000000000) {
+                let v = page_eval(fd, mut s, loaded())?
+                done = v.as_bool() ?? false
+            }
+        } catch {
+            std.sys.IoError { kind, path } => {
+                if (!(path.contains("context") || path.contains("navigat"))) { fail std.sys.IoError { kind: kind, path: path.clone() } }
+            },
+            _ => ?,
+        }
+        if (done) { break }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    // up to 2 s for requests the action started, then once more for what they changed
+    if (s.inflight.len() > 0) {
+        for _i in 0..40 {
+            if (s.inflight.len() == 0) { break }
+            std.sys.Clock.sleep(std.time.millis(50))
+            try_eval(fd, mut s, "1")
+        }
+        try_eval(fd, mut s, quiet.clone())
+    }
+    if (s.acted_in >= 0) {
+        let _ = eval_at(fd, mut s, s.acted_in, quiet.clone()) catch { _ => std.json.Value.Null }
+    }
+    unwatch(fd, mut s)
+    if (s.before.len() == 0) { return }
+    let infos = page_targets(fd, mut s)?
+    let popup = ""
+    for j in 0..infos.len() {
+        let info = infos.at(j)?
+        if (j_str(info, "type") != "page" || j_str(info, "openerId") != s.current) { continue }
+        let tid = j_str(info, "targetId")
+        let known = false
+        for k in 0..s.before.len() {
+            if (s.before[k] == tid) { known = true }
+        }
+        if (!known) { popup = tid.clone() }
+    }
+    s.before = Vec.new<str>()
+    if (popup.len() == 0) { return }
+    let from = s.current.clone()
+    detach(fd, mut s)
+    s.prev = from
+    s.owned.push(popup.clone())
+    attach(fd, mut s, popup)?
+    let _ = wait_true(fd, mut s, "location.href!=='about:blank' && ${loaded()}")?
+    s.notes.push("opened a new tab, now on it (op close goes back)")
+}
+
+fn open_step(fd: std.os.Fd, mut s: Session, step: std.json.Value, op: str, mut fresh: Vec<str>) needs { std.sys.Net, std.tasks.Tasks, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad, NotFound } {
+    detach(fd, mut s)
+    if (op == "new") {
+        // before the page loads, as sites choose their layout then
+        if (j_u64(step, "width") > 0) { set_view(mut s, step) }
+        if (s.owned.len() >= 3) {
+            let oldest = s.owned[0].clone()
+            close_tab(fd, mut s, oldest)
+        }
+        s.prev = s.current.clone()
+        let c = cdp_call(fd, mut s, "Target.createTarget", "{\"url\":\"about:blank\"}", "")?
+        let id = j_str(c, "targetId")
+        s.owned.push(id.clone())
+        fresh.push(id.clone())
+        attach(fd, mut s, id)?
+    } else {
+        let id = pick_tab(fd, mut s, op, j_str(step, "url"))?
+        attach(fd, mut s, id)?
+        // the browser lists a tab under its next address while the old empty page is still in it
+        if (op == "use" && j_str(step, "url").len() > 0 && j_str(step, "url") != "about:blank") {
+            let _ = wait_true(fd, mut s, "location.href!=='about:blank'")?
+        }
+    }
+    if (op == "new") {
+        let url = j_str(step, "url")
+        if (url != "about:blank") {
+            watch(fd, mut s, -1)?
+            navigate(fd, mut s, url, "location.href!=='about:blank' && ${loaded()}")?
+        }
+    }
+}
+
+fn run_step(fd: std.os.Fd, mut s: Session, step: std.json.Value, mut out: Vec<str>, mut fresh: Vec<str>) needs { std.sys.Net, std.tasks.Tasks, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, NotFound } {
+    let op = step.get("op")?.as_str() ?? ""
+    settle(fd, mut s)?
+    s.accept = j_str(step, "dialog") == "accept"
+    if (s.moved) {
+        s.moved = false
+        drop_frames(fd, mut s)
+    }
+    if (op == "new" || op == "use" || op == "active") {
+        open_step(fd, mut s, step, op, mut fresh)?
+        s.acted = s.agent
+        return
+    }
+    if (s.sid.len() == 0) { fail std.sys.io(.Other { code: 0 }, "No current tab: start with new, use or active") }
+    if (op == "close") {
+        let gone = s.current.clone()
+        if (!owns(s, gone.clone())) { fail std.sys.io(.Other { code: 0 }, "Not closing a tab blood-pilot did not open") }
+        close_tab(fd, mut s, gone)
+        let back = s.prev.clone()
+        if (!owns(s, back.clone()) && s.owned.len() > 0) { back = s.owned[s.owned.len() - 1].clone() }
+        if (owns(s, back.clone())) { attach(fd, mut s, back)? }
+        return
+    }
+    let sid = s.sid.clone()
+    if (op == "goto") {
+        watch(fd, mut s, -1)?
+        navigate(fd, mut s, j_str(step, "url"), loaded())?
+        s.acted = s.agent
+        return
+    }
+    if (op == "back") {
+        try_eval(fd, mut s, "history.back()")
+        std.sys.Clock.sleep(std.time.millis(120))
+        let _ = wait_true(fd, mut s, loaded())?
+        s.acted = s.agent
+        return
+    }
+    if (op == "errors") {
+        // the browser keeps a page's messages and replays them to whoever starts listening
+        s.heard = Vec.new<str>()
+        s.hearing = true
+        for domain in ["Runtime", "Log"] {
+            let _ = cdp_call(fd, mut s, "${domain}.enable", "{}", sid.clone())?
+        }
+        try_eval(fd, mut s, "1")
+        s.hearing = false
+        for domain in ["Runtime", "Log"] {
+            let _ = cdp_call(fd, mut s, "${domain}.disable", "{}", sid.clone())?
+        }
+        let all = ""
+        for i in 0..s.heard.len() {
+            if (i > 0) { all.push("\n") }
+            all.push(s.heard[i])
+        }
+        out.push(if (all.len() > 0) { all } else { "no console errors or warnings" })
+        return
+    }
+    if (op == "viewport") {
+        set_view(mut s, step)
+        apply_view(fd, mut s)?
+        s.acted = s.agent
+        return
+    }
+    if (op == "screenshot") {
+        let area = ""
+        if (j_bool(step, "full")) {
+            let size = cdp_call(fd, mut s, "Page.getLayoutMetrics", "{}", sid.clone())?.get("cssContentSize")?
+            // Chrome repeats the picture past 16384 pixels
+            let tall = size.get("height")?.as_f64() ?? 0.0
+            if (tall > 16000.0) { tall = 16000.0 }
+            area = ",\"captureBeyondViewport\":true,\"clip\":{\"x\":0,\"y\":0,\"width\":${size.get("width")?.encode()},\"height\":${tall},\"scale\":1}"
+        }
+        let shot = cdp_call(fd, mut s, "Page.captureScreenshot", "{\"format\":\"png\"${area}}", sid)?
+        let b64 = j_str(shot, "data")
+        let png = std.enc.base64_decode_vec(std.bytes.of_str(b64).view_of(), .Standard)?
+        std.sys.Fs.write(j_str(step, "path"), png)?
+        return
+    }
+    let frame = frame_of(s, j_str(step, "selector"))
+    // the pointer is drawn on the page around the frame, by to_page
+    let args = if (frame >= 0) { "{...${step.encode()},fast:true}" } else { step.encode() }
+    let call = "(${page_js()})(${args},'${s.marker}',${s.refs})"
+    if (op == "press") {
+        let keys = page_eval(fd, mut s, call)?.as_str() ?? "{}"
+        watch(fd, mut s, s.acted_in)?
+        if (s.agent) { s.before = page_ids(fd, mut s)? }
+        let rest = keys[1..keys.len()].clone()
+        let _ = cdp_call(fd, mut s, "Input.dispatchKeyEvent", "{\"type\":\"keyDown\",${rest}", sid)?
+        let _ = cdp_call(fd, mut s, "Input.dispatchKeyEvent", "{\"type\":\"keyUp\",${rest}", sid)?
+        s.acted = s.agent
+        return
+    }
+    if (op == "upload") {
+        let file = j_str(step, "path")
+        if (!(std.sys.Fs.exists(file.clone()) ?? false)) { fail std.sys.io(.NotFound, "No such file: ${file}") }
+        let eq = quote(call)
+        let w = world(s, frame)
+        let fsid = frame_sid(s, frame)
+        let res = cdp_call(fd, mut s, "Runtime.evaluate", "{\"expression\":${eq},\"awaitPromise\":true${w}}", fsid.clone())?
+        let found = res.get("result")?
+        let oid = j_str(found, "objectId")
+        if (oid.len() == 0 || res.get_view("exceptionDetails") is .Some) { fail std.sys.io(.Other { code: 0 }, "Expected a file input") }
+        let o = quote(oid)
+        let f = quote(file)
+        let _ = cdp_call(fd, mut s, "DOM.setFileInputFiles", "{\"files\":[${f}],\"objectId\":${o}}", fsid)?
+        s.acted = s.agent
+        return
+    }
+    if (op == "wait") {
+        let sel = j_str(step, "selector")
+        let ms = j_u64(step, "ms")
+        if (sel.len() == 0 && j_str(step, "text").len() == 0 && ms > 0) {
+            std.sys.Clock.sleep(std.time.millis(ms.to_i64()))
+            return
+        }
+        let there = false
+        if (frame >= 0) {
+            for _i in 0..500 {
+                there = eval_at(fd, mut s, frame, call.clone())?.as_bool() ?? false
+                if (there) { break }
+                std.sys.Clock.sleep(std.time.millis(20))
+            }
+        } else if (sel.len() == 0 && s.frames.len() > 0) {
+            // the text may appear in a frame an earlier snapshot opened
+            for _i in 0..250 {
+                for f in 0..s.frames.len() + 1 {
+                    let v = eval_at(fd, mut s, f.to_i64() - 1, call.clone()) catch { _ => std.json.Value.Null }
+                    if (v.as_bool() ?? false) { there = true }
+                }
+                if (there) { break }
+                std.sys.Clock.sleep(std.time.millis(40))
+            }
+        } else {
+            there = wait_true(fd, mut s, call)?
+        }
+        if (!there) {
+            let what = if (sel.len() > 0) { sel } else { j_str(step, "text") }
+            fail std.sys.io(.TimedOut, "Timeout waiting for ${what}")
+        }
+        return
+    }
+    if ((op == "click" || op == "fill" || op == "hover" || op == "drag") && !(j_bool(step, "fast"))) { s.drew = true }
+    if (op == "click" && s.agent) { s.before = page_ids(fd, mut s)? }
+    if (op == "click" || op == "fill" || op == "select" || op == "drag") { watch(fd, mut s, frame)? }
+    let val = eval_at(fd, mut s, frame, call)?
+    if (op == "hover" || op == "click" || op == "fill" || op == "drag") {
+        let pt = std.json.Value.parse(val.as_str() ?? "{}")?
+        if (!(j_bool(pt, "done"))) {
+            let (x, y) = to_page(fd, mut s, step, frame, pt.get("x")?.encode(), pt.get("y")?.encode())?
+            if (op == "hover") {
+                aim(fd, mut s, frame, x, y)?
+            } else if (op == "drag") {
+                let (tx, ty) = to_page(fd, mut s, step, frame, pt.get("tx")?.encode(), pt.get("ty")?.encode())?
+                aim(fd, mut s, frame, x.clone(), y.clone())?
+                mouse(fd, mut s, "mousePressed", x.clone(), y.clone())?
+                let ax = pt_num(x)
+                let ay = pt_num(y)
+                let dx = pt_num(tx.clone()) - ax
+                let dy = pt_num(ty.clone()) - ay
+                // in steps, as libraries only start a drag after some movement
+                for k in 1..11 {
+                    let part = k.to_f64() / 10.0
+                    let mx = ax + dx * part
+                    let my = ay + dy * part
+                    let _ = cdp_call(fd, mut s, "Input.dispatchMouseEvent", "{\"type\":\"mouseMoved\",\"button\":\"left\",\"buttons\":1,\"x\":${mx},\"y\":${my}}", sid.clone())?
+                    std.sys.Clock.sleep(std.time.millis(15))
+                }
+                mouse(fd, mut s, "mouseReleased", tx, ty)?
+            } else {
+                aim(fd, mut s, frame, x, y)?
+                mouse(fd, mut s, "mousePressed", x, y)?
+                mouse(fd, mut s, "mouseReleased", x, y)?
+                // no answer means the click already took the page away
+                let felt = eval_at(fd, mut s, frame, "(${page_js()})({\"op\":\"landed\",\"focus\":${op == "fill"}},'${s.marker}')") catch { _ => std.json.Value.Null }
+                if (felt.is_bool() && !(felt.as_bool() ?? true)) { s.notes.push("the browser did not deliver the real ${op}, so it was done through the page") }
+            }
+            if (op == "fill") {
+                let focus = eval_at(fd, mut s, frame, "(${page_js()})({\"op\":\"focused\"},'${s.marker}')")?
+                if (!(focus.as_bool() ?? false)) { fail std.sys.io(.Other { code: 0 }, "Focus changed") }
+                let vq = quote(j_str(step, "value"))
+                let _ = cdp_call(fd, mut s, "Input.insertText", "{\"text\":${vq}}", sid)?
+                if (s.agent) {
+                    let _ = eval_at(fd, mut s, frame, "(${page_js()})({\"op\":\"suggested\"},'${s.marker}')") catch { _ => std.json.Value.Null }
+                }
+            }
+        }
+        s.acted = s.agent
+        return
+    }
+    // an agent is shown the whole page afterwards, which says more than the chosen value
+    if (op == "select" && s.agent) {
+        s.acted = true
+        return
+    }
+    if (op == "snapshot") {
+        let n = page_eval(fd, mut s, "window['${s.marker}']?.n??0")?
+        s.refs = n.as_u64() ?? s.refs
+        if (j_str(step, "format") != "json" && val.is_str()) {
+            out.push(fill_frames(fd, mut s, step, (val.as_str() ?? "").clone(), frame, 0))
+            return
+        }
+    }
+    if (val.is_str()) {
+        out.push((val.as_str() ?? "").clone())
+    } else if (!val.is_null()) {
+        out.push(val.encode())
+    }
+}
+
+// Returns "" on success, else the error. `keep_tabs` leaves a failed call's tabs open for a retry.
+fn run_plan(fd: std.os.Fd, mut s: Session, steps: std.json.Value, opens: u64, keep_tabs: bool, mut out: Vec<str>) -> str needs { std.sys.Net, std.tasks.Tasks, std.sys.Clock, std.sys.Fs } {
+    let err = ""
+    let fresh = Vec.new<str>()
+    let at = ""
+    try {
+        for i in 0..steps.len() {
+            let step = steps.at(i)?
+            at = "step ${i} (${j_str(step, "op")}): "
+            run_step(fd, mut s, step, mut out, mut fresh)?
+        }
+        settle(fd, mut s)?
+    } catch {
+        std.sys.IoError { path, .. } => { err = "${at}${path}" },
+        _ => { err = "${at}Unexpected reply from the browser" },
+    }
+    s.acted = false
+    unwatch(fd, mut s)
+    if (s.acted_in >= 0 && (err.contains("Session with given id") || err.contains("context"))) {
+        err = "${at}That frame was reloaded, take a new snapshot"
+        s.frames = Vec.new<Frame>()
+        s.spans = Vec.new<Span>()
+        s.acted_in = -1
+    }
+    // refs offered in an error are handed out too
+    if (err.contains("use one of @e") && s.sid.len() > 0 && !s.dead) {
+        let n = page_eval(fd, mut s, "window['${s.marker}']?.n??0") catch { _ => std.json.Value.Null }
+        let top = n.as_u64() ?? 0
+        if (top > s.refs) { s.refs = top }
+    }
+    if (err.contains("Session with given id") || err.contains("Target closed")) {
+        s.sid = ""
+        s.current = ""
+    }
+    if (s.drew || !s.persistent) { clear_marks(fd, mut s, false) }
+    // a persistent server keeps the [BP] badge on the tab it controls; one-off plans drop it
+    if (keep_tabs) { badge(fd, mut s) } else {
+        clear_marks(fd, mut s, true)
+        // the bridge outlives the plan: give the tab its real size back
+        if (s.view.len() > 0) {
+            s.view = ""
+            s.touch = false
+            if (s.persistent && s.sid.len() > 0 && !s.dead && !s.stuck) { apply_view(fd, mut s) catch { _ => () } }
+        }
+    }
+    if (err.len() > 0) {
+        if (!keep_tabs) {
+            for k in 0..fresh.len() { close_tab(fd, mut s, fresh[k].clone()) }
+        }
+    } else if (opens > 3) {
+        let extra = s.owned.clone()
+        for k in 0..extra.len() {
+            if (extra[k] != s.current) { close_tab(fd, mut s, extra[k].clone()) }
+        }
+    }
+    err
+}
+
+fn run_cdp(port: u16, ws_path: str, plan_json: str, opens: u64, is_brave: bool) -> () needs { std.sys.Net, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let steps = std.json.Value.parse(plan_json)?
+    let (fd, rx) = ws_connect(port, ws_path, 20000)?
+    defer std.sys.Net.close_quiet(move fd)
+    let s = Session {
+        rx: move rx,
+        owned: Vec.new<str>(),
+        marker: "blood-agent-${port}-${opens}-${plan_json.len()}",
+        brave: is_brave,
+        persistent: false,
+        agent: false,
+        notes: Vec.new<str>(),
+        before: Vec.new<str>(),
+        frames: Vec.new<Frame>(),
+        spans: Vec.new<Span>(),
+        inflight: Vec.new<str>(),
+        heard: Vec.new<str>(),
+    }
+    let out = Vec.new<str>()
+    let err = run_plan(fd, mut s, steps, opens, false, mut out)
+    for i in 0..out.len() { std.sys.Stdio.write_out("${out[i]}\n")? }
+    for i in 0..s.notes.len() { std.sys.Stdio.eprintln(s.notes[i].clone()) }
+    if (err.len() > 0) {
+        std.sys.Stdio.eprintln(err)
+        fail std.sys.io(.Other { code: 0 }, err)
+    }
+}

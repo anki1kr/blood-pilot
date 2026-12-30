@@ -1,0 +1,459 @@
+namespace blood_agent
+
+// Long-lived front ends: `mcp` (stdio tool server) and `serve` (the bridge behind `task brave`).
+// Both hold one browser connection, so Brave asks for Allow once and no call pays a process start.
+
+// "" when every step is valid; `tab_open` lets a persistent server skip the opening step
+fn check_plan(steps: std.json.Value, tab_open: bool) -> str {
+    if (!steps.is_array() || steps.len() == 0) { return "steps must be a non-empty array" }
+    for i in 0..steps.len() {
+        let step = steps.at(i) catch { _ => std.json.Value.Null }
+        let kind = j_str(step, "op")
+        let url = j_str(step, "url")
+        if (kind == "new" || kind == "goto") {
+            if (!valid_url(url.clone())) { return "Invalid URL in step ${i}" }
+        } else if (kind == "use") {
+            if (url.len() > 0 && !valid_url(url.clone())) { return "Invalid URL in step ${i}" }
+        } else if (kind == "scroll" && j_u64(step, "count") > 0 && j_str(step, "selector").len() == 0) {
+            return "Step ${i}: scroll with count needs the selector of the items to count"
+        } else if (kind != "active" && !valid_op(kind.clone())) {
+            return "Invalid step ${i}: ${kind}"
+        }
+        if (i == 0 && !tab_open && kind != "new" && kind != "use" && kind != "active") {
+            return "Invalid step 0: ${kind} (start with new, use or active)"
+        }
+    }
+    ""
+}
+
+fn changes_page(steps: std.json.Value) -> bool {
+    for i in 0..steps.len() {
+        let step = steps.at(i) catch { _ => std.json.Value.Null }
+        let op = j_str(step, "op")
+        if (op != "wait" && op != "hover" && !(op == "scroll" && j_u64(step, "count") == 0) && op != "screenshot") { return true }
+    }
+    false
+}
+
+fn count_new(steps: std.json.Value) -> u64 {
+    let n: u64 = 0
+    for i in 0..steps.len() {
+        let step = steps.at(i) catch { _ => std.json.Value.Null }
+        if (j_str(step, "op") == "new") { n += 1 }
+    }
+    n
+}
+
+fn browser_endpoint(target: str) -> (u16, str) needs { std.sys.Env, std.sys.Fs, std.sys.Net } fails { std.sys.IoError, std.Malformed, std.json.Bad, NotFound } {
+    if (target == "brave") {
+        let local = std.os.env("LOCALAPPDATA")?
+        let file = "${local}\\BraveSoftware\\Brave-Browser\\User Data\\DevToolsActivePort"
+        if (!(std.sys.Fs.exists(file) ?? false)) { return (9222u16, "/devtools/browser") }
+        let text = strip_bom(std.sys.Fs.read_text(file)?)
+        let cut = text.find("\n") catch { NotFound { .. } => { fail std.sys.io(.Other { code: 0 }, "Invalid debug endpoint") } }
+        let port = std.num.parse_u64(text[0..cut].trim()) ?? 0
+        let path = text[cut + 1..text.len()].trim().clone()
+        if (port == 0 || port > 65535 || !path.starts_with("/devtools/browser/") || path.contains(" ") || path.contains("\n")) {
+            fail std.sys.io(.Other { code: 0 }, "Invalid debug endpoint")
+        }
+        return (port.to_u16(), move path)
+    }
+    let port = std.num.parse_u64(target) ?? 0
+    if (port == 0 || port > 65535) { fail std.sys.io(.Other { code: 0 }, "Expected brave or a port number") }
+    let ver = http_req(port.to_u16(), "GET", "/json/version", "")?
+    let vj = std.json.Value.parse(ver)?
+    parse_ws_url(j_str(vj, "webSocketDebuggerUrl"))?
+}
+
+fn connect_help(target: str) -> str {
+    if (target == "brave") {
+        return "Unable to connect to Brave. Enable brave://inspect/#remote-debugging and click Allow."
+    }
+    "Unable to connect to the browser on port ${target}"
+}
+
+fn status_json(fd: std.os.Fd, mut s: Session, port: u16) -> str needs { std.sys.Net, std.tasks.Tasks, std.sys.Process } fails { std.sys.IoError, std.Malformed, std.json.Bad, NotFound } {
+    let infos = page_targets(fd, mut s)?
+    let tabs = ""
+    for j in 0..infos.len() {
+        let info = infos.at(j)?
+        if (j_str(info, "type") != "page") { continue }
+        let tid = j_str(info, "targetId")
+        let owned = false
+        for k in 0..s.owned.len() {
+            if (s.owned[k] == tid) { owned = true }
+        }
+        let current = tid == s.current
+        if (!owned && !current) { continue }
+        let i = quote(tid)
+        let t = quote(j_str(info, "title"))
+        let u = quote(j_str(info, "url"))
+        if (tabs.len() > 0) { tabs.push(",") }
+        tabs.push("{\"id\":${i},\"title\":${t},\"url\":${u},\"owned\":${owned},\"current\":${current}}")
+    }
+    "{\"active\":true,\"port\":${port},\"pid\":${std.sys.Process.pid()},\"controlledTabs\":[${tabs}]}"
+}
+
+// ---- MCP over stdio ----
+
+pub struct Call {
+    id: str,
+    name: str,
+    steps: std.json.Value,
+}
+
+fn next_line(mut buf: std.bytes.Bytes) -> Option<str> needs { std.sys.Stdio } fails { std.sys.IoError } {
+    while (true) {
+        for i in 0..buf.len() {
+            if (buf.byte(i) == 10) {
+                let line = bytes_to_str(buf.view_of()[0..i]) catch { std.Malformed { .. } => "?" }
+                buf = bytes_drop_front(buf, i + 1)
+                return .Some(line.trim().clone())
+            }
+        }
+        let chunk = std.bytes.Bytes.with_capacity(65536)
+        if (std.sys.Stdio.read_in(mut chunk)? == 0) { break }
+        buf.push_bytes(chunk.view_of())
+    }
+    .None
+}
+
+fn rpc(id: str, body: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("{\"jsonrpc\":\"2.0\",\"id\":${id},${body}}\n")?
+}
+
+fn tool_reply(id: str, text: str, failed: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let t = quote(text)
+    rpc(id, "\"result\":{\"content\":[{\"type\":\"text\",\"text\":${t}}],\"isError\":${failed}}")?
+}
+
+fn tools_json() -> str {
+    let help = quote("Drive the browser with a list of steps, run in order. Open or pick a tab first: {op:new,url} | {op:use,url} (tab already open) | {op:active} (focused tab); later calls stay on it. A call that reads nothing replies with the page: its text, with controls as @eN button|input|select \"name\" (a link is just @eN \"name\"), so do not ask for a snapshot after acting; a failed step replies with the page too. Read: snapshot{selector?, find:\"words|other\" for matching lines only, from}, text, markdown, links, tables, images, metadata, html, errors (page console), scrape{selector,attribute|fields}, eval{expression} (only for what the page text does not show; read the page first). Act: click|hover{selector}, fill{selector,value}, select{selector,value}, press{key}, upload{selector,path}, scroll{pixels} or {selector,count} (scrolls a list that loads more until count items are there), drag{selector,to}, wait{selector|text|ms}, goto{url}, back, close, screenshot{path,full}, viewport{width,height} (phone layout up to 600 wide; new takes them too; no width = normal). selector is @eN, CSS or text=Label. Each step already waits for its element, page loads and requests, so skip wait{ms}. alert/confirm are dismissed unless the step has dialog:\"accept\". fast:true skips the visible cursor.")
+    "{\"tools\":[{\"name\":\"run\",\"description\":${help},\"inputSchema\":{\"type\":\"object\",\"properties\":{\"steps\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\"},\"url\":{\"type\":\"string\"},\"selector\":{\"type\":\"string\"},\"value\":{\"type\":\"string\"},\"expression\":{\"type\":\"string\"}},\"required\":[\"op\"]}}},\"required\":[\"steps\"]}},{\"name\":\"status\",\"description\":\"List the tabs this server opened or controls.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}]}"
+}
+
+// answers everything that needs no browser and returns the next tool call; .None at end of input
+fn next_call(mut buf: std.bytes.Bytes) -> Option<Call> needs { std.sys.Stdio } fails { std.sys.IoError } {
+    while (true) {
+        let got = next_line(mut buf)?
+        let .Some(line) = got else { break }
+        if (line.len() == 0) { continue }
+        let msg = std.json.Value.parse(line) catch { _ => std.json.Value.Null }
+        if (msg.is_null()) {
+            rpc("null", "\"error\":{\"code\":-32700,\"message\":\"Parse error\"}")?
+            continue
+        }
+        let id = match msg.get_view("id") {
+            .Some(v) => v.encode(),
+            .None => "",
+        }
+        let method = j_str(msg, "method")
+        if (id.len() == 0 || method.len() == 0) { continue }
+        let params = msg.get("params") catch { NotFound { .. } => std.json.Value.Null }
+        if (method == "initialize") {
+            let asked = j_str(params, "protocolVersion")
+            let version = quote(if (asked.len() > 0) { asked } else { "2025-06-18" })
+            rpc(id, "\"result\":{\"protocolVersion\":${version},\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"blood-pilot\",\"version\":\"1.0.0\"}}")?
+        } else if (method == "ping") {
+            rpc(id, "\"result\":{}")?
+        } else if (method == "tools/list") {
+            rpc(id, "\"result\":${tools_json()}")?
+        } else if (method == "tools/call") {
+            let name = j_str(params, "name")
+            if (name != "run" && name != "status") {
+                tool_reply(id, "Unknown tool: ${name}", true)?
+                continue
+            }
+            let args = params.get("arguments") catch { NotFound { .. } => std.json.Value.Null }
+            let steps = args.get("steps") catch { _ => std.json.Value.Null }
+            return .Some(Call { id: move id, name: move name, steps: move steps })
+        } else {
+            rpc(id, "\"error\":{\"code\":-32601,\"message\":\"Method not found\"}")?
+        }
+    }
+    .None
+}
+
+fn answer(fd: std.os.Fd, mut s: Session, call: Call) needs { std.sys.Net, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError } {
+    if (call.name == "status") {
+        try {
+            let text = status_json(fd, mut s, 0)?
+            tool_reply(call.id.clone(), text, false)?
+        } catch {
+            std.sys.IoError { path, .. } => { tool_reply(call.id.clone(), path.clone(), true)? },
+            _ => { tool_reply(call.id.clone(), "Unexpected reply from the browser", true)? },
+        }
+        return
+    }
+    let bad = check_plan(call.steps, s.sid.len() > 0)
+    if (bad.len() > 0) {
+        tool_reply(call.id.clone(), bad, true)?
+        return
+    }
+    let out = Vec.new<str>()
+    let err = run_plan(fd, mut s, call.steps, count_new(call.steps), true, mut out)
+    // nothing was asked to be read: show the page, so the agent need not spend a turn asking
+    if (err.len() == 0 && out.len() == 0 && s.sid.len() > 0 && changes_page(call.steps)) {
+        let look = std.json.Value.parse("[{\"op\":\"snapshot\"}]") catch { _ => std.json.Value.Null }
+        err = run_plan(fd, mut s, look, 0, true, mut out)
+    }
+    if (err.len() > 0) {
+        // what is on the page now is what the agent needs to correct the step
+        if (!s.dead && !s.stuck && s.sid.len() > 0) {
+            let look = std.json.Value.parse("[{\"op\":\"snapshot\",\"max\":4000}]") catch { _ => std.json.Value.Null }
+            let _ = run_plan(fd, mut s, look, 0, true, mut out)
+        }
+        let first = Vec.new<str>()
+        first.push(err.clone())
+        for i in 0..out.len() { first.push(out[i].clone()) }
+        out = move first
+    }
+    let text = ""
+    for i in 0..s.notes.len() {
+        text.push("[${s.notes[i]}]\n")
+    }
+    s.notes = Vec.new<str>()
+    for i in 0..out.len() {
+        if (i > 0) { text.push("\n") }
+        text.push(out[i])
+    }
+    if (out.len() == 0 || text.len() == 0) { text.push("ok") }
+    tool_reply(call.id.clone(), text, err.len() > 0)?
+}
+
+// serves calls over one browser connection; true at end of input, false when the link drops
+fn mcp_linked(target: str, mut buf: std.bytes.Bytes, mut kept: Vec<str>, move first: Call) -> bool needs { std.sys.Net, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.Malformed, std.json.Bad, NotFound } {
+    let (port, path) = browser_endpoint(target.clone())?
+    let (fd, rx) = ws_connect(port, path, 120000)?
+    defer std.sys.Net.close_quiet(move fd)
+    let s = Session {
+        rx: move rx,
+        owned: Vec.new<str>(),
+        marker: "blood-agent-${std.sys.Process.pid()}",
+        brave: target == "brave",
+        persistent: true,
+        agent: true,
+        notes: Vec.new<str>(),
+        before: Vec.new<str>(),
+        frames: Vec.new<Frame>(),
+        spans: Vec.new<Span>(),
+        inflight: Vec.new<str>(), heard: Vec.new<str>(),
+    }
+    // after a dropped link: back to the same tab, first in the list, when it is still open
+    if (kept.len() > 0) {
+        for i in 1..kept.len() { s.owned.push(kept[i].clone()) }
+        attach(fd, mut s, kept[0].clone()) catch { _ => { s.current = ""; s.sid = "" } }
+        kept = Vec.new<str>()
+    }
+    let call = move first
+    while (true) {
+        answer(fd, mut s, call)?
+        if (s.dead) {
+            if (s.current.len() > 0) { kept.push(s.current.clone()) }
+            for i in 0..s.owned.len() { if (kept.len() > 0) { kept.push(s.owned[i].clone()) } }
+            return false
+        }
+        let got = next_call(mut buf)?
+        let .Some(next) = got else { break }
+        call = move next
+    }
+    detach(fd, mut s)
+    true
+}
+
+// the browser is only contacted on the first tool call, so starting the server never prompts
+fn serve_mcp(target: str) needs { std.sys.Net, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.new()
+    let kept = Vec.new<str>()
+    while (true) {
+        let got = next_call(mut buf)?
+        let .Some(call) = got else { break }
+        if (call.name == "status") {
+            tool_reply(call.id.clone(), "{\"active\":false,\"controlledTabs\":[]}", false)?
+            continue
+        }
+        let bad = check_plan(call.steps, kept.len() > 0)
+        if (bad.len() > 0) {
+            tool_reply(call.id.clone(), bad, true)?
+            continue
+        }
+        let id = call.id.clone()
+        let done = false
+        try {
+            done = mcp_linked(target.clone(), mut buf, mut kept, move call)?
+        } catch {
+            _ => { tool_reply(id.clone(), connect_help(target.clone()), true)? },
+        }
+        if (done) { break }
+    }
+}
+
+// ---- bridge for `task brave`: one request per connection on 127.0.0.1 ----
+
+fn http_reply(conn: std.os.Fd, body: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+    std.sys.Net.send(conn, std.bytes.of_str(resp).view_of())?
+}
+
+fn http_read(conn: std.os.Fd) -> (str, str) needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, NotFound } {
+    let acc = std.bytes.Bytes.new()
+    let hdr_end: i64 = -1
+    let need: i64 = -1
+    let path = ""
+    while (true) {
+        if (hdr_end >= 0 && acc.len() >= hdr_end.to_u64() + 4 + need.to_u64()) { break }
+        let chunk = recv_chunk(conn, 30000)?
+        if (chunk.len() == 0) { fail std.sys.io(.UnexpectedEof, "request cut short") }
+        acc.push_bytes(chunk.view_of())
+        if (acc.len() > 4194304) { fail std.sys.io(.Other { code: 0 }, "request too large") }
+        if (hdr_end < 0) {
+            hdr_end = find_header_end(acc)
+            if (hdr_end >= 0) {
+                let hdrs = bytes_to_str(acc.view_of()[0..hdr_end.to_u64()])?
+                let n = parse_content_length(hdrs.clone())
+                need = if (n > 0) { n } else { 0 }
+                let a = hdrs.find(" ")?
+                let b = hdrs.find_from(" ", a + 1)?
+                path = hdrs[a + 1..b].clone()
+            }
+        }
+    }
+    let start = hdr_end.to_u64() + 4
+    (move path, bytes_to_str(acc.view_of()[start..start + need.to_u64()])?)
+}
+
+// true once the bridge was asked to stop
+fn bridge_request(conn: std.os.Fd, fd: std.os.Fd, mut s: Session, token: str, port: u16) -> bool needs { std.sys.Net, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed, std.json.Bad, NotFound } {
+    let (path, raw) = http_read(conn)?
+    let body = std.json.Value.parse(raw) catch { _ => std.json.Value.Null }
+    if (j_str(body, "token") != token) {
+        http_reply(conn, "{\"ok\":false,\"error\":\"Unauthorized\",\"lines\":[]}")?
+        return false
+    }
+    if (path == "/stop") {
+        detach(fd, mut s)
+        http_reply(conn, "{\"ok\":true,\"lines\":[]}")?
+        return true
+    }
+    if (path == "/status") {
+        http_reply(conn, status_json(fd, mut s, port)?)?
+        return false
+    }
+    let steps = body.get("steps") catch { _ => std.json.Value.Null }
+    let err = check_plan(steps, false)
+    let out = Vec.new<str>()
+    if (err.len() == 0) { err = run_plan(fd, mut s, steps, j_u64(body, "opens"), false, mut out) }
+    if (err.len() > 0) {
+        let e = quote(err)
+        http_reply(conn, "{\"ok\":false,\"error\":${e},\"lines\":[]}")?
+        return false
+    }
+    let lines = ""
+    for i in 0..out.len() {
+        if (i > 0) { lines.push(",") }
+        lines.push(quote(out[i].clone()))
+    }
+    http_reply(conn, "{\"ok\":true,\"lines\":[${lines}]}")?
+    false
+}
+
+fn run_bridge(state_file: str) needs { std.sys.Net, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random } fails { std.sys.IoError, std.Malformed, std.json.Bad, NotFound, std.os.Errno } {
+    let (port, path) = browser_endpoint("brave")?
+    let (fd, rx) = ws_connect(port, path, 120000)?
+    defer std.sys.Net.close_quiet(move fd)
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+    defer std.sys.Net.close_quiet(move listener)
+    let bport = std.sys.Net.local_port(listener)?
+    let token = std.enc.base64_str(std.sys.Random.bytes(24)?.view_of(), .Standard)
+    let s = Session {
+        rx: move rx,
+        owned: Vec.new<str>(),
+        marker: "blood-agent-${std.sys.Process.pid()}",
+        brave: true,
+        persistent: true,
+        agent: false,
+        notes: Vec.new<str>(),
+        before: Vec.new<str>(),
+        frames: Vec.new<Frame>(),
+        spans: Vec.new<Span>(),
+        inflight: Vec.new<str>(), heard: Vec.new<str>(),
+    }
+    let t = quote(token.clone())
+    std.sys.Fs.write(state_file.clone(), std.bytes.of_str("{\"port\":${bport},\"token\":${t},\"pid\":${std.sys.Process.pid()}}"))?
+    while (!s.dead) {
+        let conn = std.sys.Net.accept(listener)?
+        let stop = bridge_request(conn, fd, mut s, token.clone(), bport) catch { _ => false }
+        std.sys.Net.close_quiet(move conn)
+        if (stop) { break }
+    }
+    std.sys.Fs.remove(state_file.clone()) catch { _ => () }
+}
+
+fn serve_bridge() -> u8 needs { std.sys.Net, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random } fails { std.sys.IoError, NotFound } {
+    let tmp = std.os.env("TEMP")?
+    let ok = true
+    try {
+        run_bridge("${tmp}\\blood-pilot-brave.json")?
+    } catch {
+        _ => { ok = false },
+    }
+    if (!ok) {
+        std.sys.Fs.write("${tmp}\\blood-pilot-brave.err", std.bytes.of_str(connect_help("brave")))?
+        return 1
+    }
+    0
+}
+
+// ---- client side of the bridge ----
+
+// .None when no bridge is listening
+fn post_bridge(state_file: str, plan: str, opens: u64) -> Option<str> needs { std.sys.Net, std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    if (!(std.sys.Fs.exists(state_file.clone()) ?? false)) { return .None }
+    let st = std.json.Value.parse(strip_bom(std.sys.Fs.read_text(state_file.clone())?))?
+    let port = j_u64(st, "port").to_u16()
+    let token = quote(j_str(st, "token"))
+    let reply = ""
+    let reached = true
+    try {
+        reply = http_req(port, "POST", "/run", "{\"token\":${token},\"steps\":${plan},\"opens\":${opens}}")?
+    } catch {
+        std.sys.IoError { .. } => { reached = false },
+        _ => ?,
+    }
+    if (!reached) {
+        std.sys.Fs.remove(state_file.clone()) catch { _ => () }
+        return .None
+    }
+    .Some(move reply)
+}
+
+fn start_bridge(state_file: str, err_file: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.remove(err_file.clone()) catch { _ => () }
+    std.sys.Stdio.eprintln("Waiting for Brave 'Allow remote debugging?' click (up to 120s)...")
+    let args = Vec.new<str>()
+    args.push("serve")
+    let cmd = std.sys.Command {
+        program: std.sys.Process.self_path()?, args: move args, cwd: ".",
+        stdout: std.sys.Stream.Null, stderr: std.sys.Stream.Null, timeout_ns: 0,
+    }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null, stdout: std.sys.Stream.Null, stderr: std.sys.Stream.Null,
+        own_group: true, reset_sigpipe: false, detached: true,
+    })?
+    match std.sys.IoChild.detach(move child) {
+        .Ok(_) => {},
+        .Err(e) => {
+            let std.sys.IoDetachError { child, error } = move e
+            std.sys.IoChild.abort(move child)
+            fail error
+        },
+    }
+    for _i in 0..1250 {
+        if (std.sys.Fs.exists(state_file.clone()) ?? false) { return }
+        if (std.sys.Fs.exists(err_file.clone()) ?? false) {
+            fail std.sys.io(.Other { code: 0 }, std.sys.Fs.read_text(err_file.clone())?)
+        }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    fail std.sys.io(.TimedOut, "Timed out waiting for Brave 'Allow remote debugging' approval (enable at brave://inspect/#remote-debugging)")
+}

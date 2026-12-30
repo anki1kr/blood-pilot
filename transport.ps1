@@ -10,72 +10,8 @@ if($payload -and $payload.StartsWith('@')){
 }else{
     $steps=$utf.GetString([Convert]::FromBase64String($payload)) | ConvertFrom-Json
 }
-$stateFile=Join-Path $env:TEMP 'blood-pilot-brave.json'
-$errFile=Join-Path $env:TEMP 'blood-pilot-brave.err'
-
-if($opens -eq -3){
-    if(!(Test-Path $stateFile)){Write-Output '{"active":false,"controlledTabs":[]}'; exit 0}
-    try{
-        $st=Get-Content $stateFile -Raw | ConvertFrom-Json
-        $res=Invoke-RestMethod "http://127.0.0.1:$($st.port)/status" -Method Post -Body (@{token=$st.token}|ConvertTo-Json -Compress) -ContentType 'application/json' -TimeoutSec 5
-        Write-Output ($res | ConvertTo-Json -Compress -Depth 6)
-    }catch{
-        Write-Output '{"active":false,"controlledTabs":[]}'
-    }
-    exit 0
-}
-
-if($opens -eq -2){
-    if(Test-Path $stateFile){
-        try{
-            $st=Get-Content $stateFile -Raw | ConvertFrom-Json
-            Invoke-RestMethod "http://127.0.0.1:$($st.port)/stop" -Method Post -Body (@{token=$st.token}|ConvertTo-Json -Compress) -ContentType 'application/json' -TimeoutSec 5 | Out-Null
-        }catch{}
-        Remove-Item $stateFile -Force -ErrorAction SilentlyContinue
-    }
-    exit 0
-}
-
-if($address -eq 'brave' -and $opens -ge 0){
-    if(Test-Path $stateFile){
-        try{
-            $st=Get-Content $stateFile -Raw | ConvertFrom-Json
-            $body=@{token=$st.token;steps=$steps;opens=$opens} | ConvertTo-Json -Compress -Depth 12
-            $res=Invoke-RestMethod "http://127.0.0.1:$($st.port)/run" -Method Post -Body $utf.GetBytes($body) -ContentType 'application/json; charset=utf-8' -TimeoutSec 300
-            if(-not $res.ok){throw $res.error}
-            foreach($ln in $res.lines){[Console]::WriteLine($ln)}
-            exit 0
-        }catch{
-            if($_.Exception.Message -notmatch 'Unable to connect|actively refused|connection was forcibly closed'){throw}
-            Remove-Item $stateFile -Force -ErrorAction SilentlyContinue
-        }
-    }
-    Remove-Item $errFile -Force -ErrorAction SilentlyContinue
-    [Console]::Error.WriteLine("Waiting for Brave 'Allow remote debugging?' click (up to 120s)...")
-    $daemonFile=Join-Path $env:TEMP 'blood-pilot-brave-daemon.ps1'
-    [IO.File]::WriteAllText($daemonFile,$MyInvocation.MyCommand.ScriptBlock.ToString(),$utf)
-    $win=$env:SystemRoot
-    $dp=Start-Process -FilePath "$win\System32\WindowsPowerShell\v1.0\powershell.exe" -ArgumentList @('-NoProfile','-NonInteractive','-File',$daemonFile,$endpoint,'W10=','-1') -WindowStyle Hidden -PassThru
-    for($i=0;$i -lt 1200;$i++){
-        if(Test-Path $stateFile){break}
-        if($dp.HasExited){
-            $msg=if(Test-Path $errFile){Get-Content $errFile -Raw}else{'Brave remote debugging bridge failed to start'}
-            throw $msg.Trim()
-        }
-        Start-Sleep -Milliseconds 100
-    }
-    if(!(Test-Path $stateFile)){
-        try{$dp.Kill()}catch{}
-        throw "Timed out waiting for Brave 'Allow remote debugging' approval (enable at brave://inspect/#remote-debugging)"
-    }
-    $st=Get-Content $stateFile -Raw | ConvertFrom-Json
-    $body=@{token=$st.token;steps=$steps;opens=$opens} | ConvertTo-Json -Compress -Depth 12
-    $res=Invoke-RestMethod "http://127.0.0.1:$($st.port)/run" -Method Post -Body $utf.GetBytes($body) -ContentType 'application/json; charset=utf-8' -TimeoutSec 300
-    if(-not $res.ok){throw $res.error}
-    foreach($ln in $res.lines){[Console]::WriteLine($ln)}
-    exit 0
-}
-
+# PS 5.1 hands back a JSON array as one wrapped object, which ConvertTo-Json later writes as {value,Count}
+$steps=@($steps | ForEach-Object {$_})
 $owned=[Collections.Generic.List[string]]::new()
 $socket=[Net.WebSockets.ClientWebSocket]::new()
 $socket.Options.Proxy=$null
@@ -84,6 +20,8 @@ $marker='blood-agent-'+[guid]::NewGuid().ToString('N')
 $sid=$null
 $current=$null
 
+# the page is loaded, or was parsed 3 s ago and only waits for a slow image or script
+$loaded="(document.readyState==='complete'||(document.readyState==='interactive'&&performance.now()-(performance.getEntriesByType('navigation')[0]?.domInteractive??performance.now())>3000))"
 function Invoke-Protocol($method,$params=@{},$session=$null){
     $script:seq++
     $msg=@{id=$seq;method=$method;params=$params}
@@ -102,10 +40,20 @@ function Invoke-Protocol($method,$params=@{},$session=$null){
             } until($reply.EndOfMessage)
             $event=$utf.GetString($stream.ToArray()) | ConvertFrom-Json
             $stream.Dispose()
+            if($null -ne $script:heard -and !$event.id){Add-Heard $event}
         } until($event.id -eq $seq)
         if($event.error){throw "$method`: $($event.error.message)"}
         return $event.result
     } finally {$timer.Dispose()}
+}
+function Add-Heard($e){
+    $p=$e.params
+    $line=switch($e.method){
+        'Runtime.exceptionThrown'{$d=$p.exceptionDetails;$t=if($d.exception.description){$d.exception.description}else{$d.text};"error: uncaught $(($t -split "`n")[0]) ($($d.url):$($d.lineNumber+1))"}
+        'Log.entryAdded'{if($p.entry.level -in 'error','warning'){"$($p.entry.level): $($p.entry.text) ($($p.entry.url))"}}
+        'Runtime.consoleAPICalled'{if($p.type -in 'error','warning','assert'){"$($p.type): "+(($p.args | ForEach-Object {if($null -ne $_.value){$_.value}else{$_.description}}) -join ' ')}}
+    }
+    if($line -and $script:heard.Count -lt 50){$script:heard.Add($line)}
 }
 function Invoke-Page($expression){
     $r=Invoke-Protocol Runtime.evaluate @{expression=$expression;awaitPromise=$true;returnByValue=$true} $script:sid
@@ -114,6 +62,17 @@ function Invoke-Page($expression){
 }
 function Clear-Pointer {
     if($script:sid){try{Invoke-Page "document.getElementById('$marker')?.remove();document.getElementById('$marker-pill')?.remove();if(document.title.startsWith('[BP] '))document.title=document.title.slice(5);delete window['$marker']" | Out-Null}catch{}}
+}
+# up to 600 wide is a phone unless the step says otherwise; no width gives the normal size back
+function Set-View($step){
+    $mobile=$false
+    if($step.width){
+        $mobile=if($null -ne $step.mobile){[bool]$step.mobile}else{$step.width -le 600}
+        $height=if($step.height){$step.height}elseif($step.width -le 600){844}else{800}
+        $scale=if($step.scale){$step.scale}else{1}
+        Invoke-Protocol Emulation.setDeviceMetricsOverride @{width=$step.width;height=$height;deviceScaleFactor=$scale;mobile=$mobile} $script:sid | Out-Null
+    }else{Invoke-Protocol Emulation.clearDeviceMetricsOverride @{} $script:sid | Out-Null}
+    Invoke-Protocol Emulation.setTouchEmulationEnabled @{enabled=$mobile} $script:sid | Out-Null
 }
 function Close-Owned($id){
     if($owned.Contains($id)){
@@ -124,12 +83,14 @@ function Close-Owned($id){
 function Invoke-Plan($planSteps,$planOpens){
     $outLines=[Collections.Generic.List[string]]::new()
     $planOk=$false
+    $view=$null
     try{
         foreach($step in $planSteps){
             $op=$step.op
             if($op -in 'new','use','active'){
                 Clear-Pointer
-                if($script:sid){Invoke-Protocol Target.detachFromTarget @{sessionId=$script:sid} | Out-Null; $script:sid=$null}
+                # the bridge outlives its tabs (failure cleanup, or closed by hand), so the old session may already be gone
+                if($script:sid){try{Invoke-Protocol Target.detachFromTarget @{sessionId=$script:sid} | Out-Null}catch{}; $script:sid=$null}
                 if($op -eq 'active' -or ($op -eq 'use' -and !$step.url)){
                     $pages=@((Invoke-Protocol Target.getTargets).targetInfos | Where-Object {$_.type -eq 'page'})
                     if($pages.Count -eq 0){throw 'No open page tab found'}
@@ -156,22 +117,25 @@ function Invoke-Plan($planSteps,$planOpens){
                 $script:sid=(Invoke-Protocol Target.attachToTarget @{targetId=$script:current;flatten=$true}).sessionId
                 Invoke-Protocol Target.activateTarget @{targetId=$script:current} | Out-Null
                 try{Invoke-Page "if(!document.title.startsWith('[BP] '))document.title='[BP] '+document.title" | Out-Null}catch{}
+                if($op -eq 'new' -and $step.width){$view=$step}
+                if($op -eq 'new' -and $view){Set-View $view}
                 if($op -eq 'new' -and $step.url -ne 'about:blank'){
                     $nav=Invoke-Protocol Page.navigate @{url=$step.url} $script:sid
                     if($nav.errorText){throw $nav.errorText}
                     for($i=0;$i -lt 500;$i++){
-                        try{if(Invoke-Page "location.href!=='about:blank' && document.readyState==='complete'"){break}}catch{if($_ -notmatch 'context'){throw}}
+                        try{if(Invoke-Page "location.href!=='about:blank' && $loaded"){break}}catch{if($_ -notmatch 'context'){throw}}
                         Start-Sleep -Milliseconds 20
                     }
                     if($i -eq 500){throw 'Navigation timeout'}
                 }
                 continue
             }
+            if($op -in 'upload','close','drag'){throw "$op needs task or mcp"}
             if($op -eq 'goto'){
                 $nav=Invoke-Protocol Page.navigate @{url=$step.url} $script:sid
                 if($nav.errorText){throw $nav.errorText}
                 for($i=0;$i -lt 500;$i++){
-                    try{if(Invoke-Page "document.readyState==='complete'"){break}}catch{if($_ -notmatch 'context'){throw}}
+                    try{if(Invoke-Page $loaded){break}}catch{if($_ -notmatch 'context'){throw}}
                     Start-Sleep -Milliseconds 20
                 }
                 if($i -eq 500){throw 'Navigation timeout'}
@@ -181,18 +145,39 @@ function Invoke-Plan($planSteps,$planOpens){
                 Invoke-Page "history.back()" | Out-Null
                 Start-Sleep -Milliseconds 120
                 for($i=0;$i -lt 500;$i++){
-                    try{if(Invoke-Page "document.readyState==='complete'"){break}}catch{if($_ -notmatch 'context'){throw}}
+                    try{if(Invoke-Page $loaded){break}}catch{if($_ -notmatch 'context'){throw}}
                     Start-Sleep -Milliseconds 20
                 }
                 continue
             }
+            if($op -eq 'errors'){
+                # the browser keeps a page's messages and replays them to whoever starts listening
+                $script:heard=[Collections.Generic.List[string]]::new()
+                foreach($d in 'Runtime','Log'){Invoke-Protocol "$d.enable" @{} $script:sid | Out-Null}
+                Invoke-Page '1' | Out-Null
+                foreach($d in 'Runtime','Log'){Invoke-Protocol "$d.disable" @{} $script:sid | Out-Null}
+                $outLines.Add($(if($script:heard.Count){$script:heard -join "`n"}else{'no console errors or warnings'}))
+                $script:heard=$null
+                continue
+            }
+            if($op -eq 'viewport'){$view=if($step.width){$step}else{$null};Set-View $step;continue}
             if($op -eq 'screenshot'){
-                $shot=Invoke-Protocol Page.captureScreenshot @{format='png'} $script:sid
+                $ask=@{format='png'}
+                if($step.full){
+                    $size=(Invoke-Protocol Page.getLayoutMetrics @{} $script:sid).cssContentSize
+                    $ask.captureBeyondViewport=$true
+                    $ask.clip=@{x=0;y=0;width=$size.width;height=[Math]::Min($size.height,16000);scale=1}
+                }
+                $shot=Invoke-Protocol Page.captureScreenshot $ask $script:sid
                 [IO.File]::WriteAllBytes($step.path,[Convert]::FromBase64String($shot.data))
                 continue
             }
             if($op -eq 'press'){
-                foreach($type in 'keyDown','keyUp'){Invoke-Protocol Input.dispatchKeyEvent @{type=$type;key=$step.key;code=$step.key} $script:sid | Out-Null}
+                foreach($type in 'keyDown','keyUp'){
+                    $k=@{type=$type;key=$step.key;code=$step.key}
+                    if($step.key -eq 'Enter'){$k.text="`r";$k.windowsVirtualKeyCode=13}
+                    Invoke-Protocol Input.dispatchKeyEvent $k $script:sid | Out-Null
+                }
                 continue
             }
             if($address -eq 'fresh' -and $null -eq $step.delay -and $null -eq $step.fast){$step | Add-Member -NotePropertyName fast -NotePropertyValue $true -Force}
@@ -200,11 +185,13 @@ function Invoke-Plan($planSteps,$planOpens){
             $js=__JS__
             if($op -eq 'wait'){
                 if(!$step.selector -and $step.ms){Start-Sleep -Milliseconds ([int]$step.ms);continue}
+                $waited=[Diagnostics.Stopwatch]::StartNew()
                 for($i=0;$i -lt 500;$i++){
                     try{if(Invoke-Page "($js)($json,'$marker')"){break}}catch{if($_ -notmatch 'context|navigat'){throw}}
+                    if($step.optional -and $waited.ElapsedMilliseconds -gt 6000){break}
                     Start-Sleep -Milliseconds 20
                 }
-                if($i -eq 500){throw "Timeout waiting for $($step.selector)"}
+                if($i -eq 500 -and !$step.optional){throw "Timeout waiting for $($step.selector)"}
                 continue
             }
             $result=Invoke-Page "($js)($json,'$marker')"
@@ -213,12 +200,15 @@ function Invoke-Plan($planSteps,$planOpens){
                 Invoke-Protocol Input.dispatchMouseEvent @{type='mouseMoved';x=$point.x;y=$point.y} $script:sid | Out-Null
             } elseif($op -in 'click','fill'){
                 $point=$result | ConvertFrom-Json
+                if($point.done){continue}
                 foreach($type in 'mouseMoved','mousePressed','mouseReleased'){
                     Invoke-Protocol Input.dispatchMouseEvent @{type=$type;x=$point.x;y=$point.y;button='left';clickCount=1} $script:sid | Out-Null
                 }
+                $landed=$true
+                try{$landed=Invoke-Page "($js)({op:'landed',focus:$(if($op -eq 'fill'){'true'}else{'false'})},'$marker')"}catch{}
+                if($landed -eq $false){[Console]::Error.WriteLine("the browser did not deliver the real $op, so it was done through the page")}
                 if($op -eq 'fill'){
-                    if(!(Invoke-Page "window['$marker'].target===document.activeElement")){throw 'Focus changed'}
-                    Invoke-Page "document.activeElement.select()" | Out-Null
+                    if(!(Invoke-Page "($js)({op:'focused'},'$marker')")){throw 'Focus changed'}
                     Invoke-Protocol Input.insertText @{text=$step.value} $script:sid | Out-Null
                 }
             } elseif($null -ne $result){$outLines.Add([string]$result)}
@@ -243,77 +233,31 @@ try {
         $proc=Start-Process -FilePath $chrome -ArgumentList @('--headless=new','--disable-background-networking','--no-first-run','--remote-debugging-port=0',('--user-data-dir="'+$freshDir+'"'),'about:blank') -PassThru -WindowStyle Hidden
         $portFile=Join-Path $freshDir DevToolsActivePort
         for($i=0;$i -lt 600 -and !(Test-Path $portFile);$i++){Start-Sleep -Milliseconds 20}
-    } elseif($address -eq 'brave'){
-        $portFile="$env:LOCALAPPDATA/BraveSoftware/Brave-Browser/User Data/DevToolsActivePort"
     }
     if($portFile -and (Test-Path $portFile)){
         $p=Get-Content $portFile
         if($p[0] -notmatch '^\d+$' -or $p[1] -notmatch '^/devtools/browser/[a-z0-9-]+$'){throw 'Invalid debug endpoint'}
         $ws="ws://127.0.0.1:"+$p[0]+$p[1]
-    } elseif($address -eq 'brave'){$ws='ws://127.0.0.1:9222/devtools/browser'}
+    }
     elseif($address -match '^\d{1,5}$'){
         $ws=(Invoke-RestMethod "http://127.0.0.1:$address/json/version" -MaximumRedirection 0 -TimeoutSec 5).webSocketDebuggerUrl
     }
     if($ws -notmatch '^ws://(127\.0\.0\.1|localhost):\d+/devtools/browser(/[a-z0-9-]+)?$'){throw 'Expected local browser endpoint'}
-    try{
-        $wsTimeout=if($address -eq 'brave'){120000}else{20000}
-        $socket.ConnectAsync([uri]$ws,[Threading.CancellationTokenSource]::new($wsTimeout).Token).GetAwaiter().GetResult() | Out-Null
-    }catch{
-        $msg=if($address -eq 'brave'){"Unable to connect to Brave CDP ($ws). Enable brave://inspect/#remote-debugging and click Allow."}else{$_.Exception.Message}
-        if($opens -eq -1){[IO.File]::WriteAllText($errFile,$msg,$utf)}
-        throw $msg
-    }
+    $socket.ConnectAsync([uri]$ws,[Threading.CancellationTokenSource]::new(20000).Token).GetAwaiter().GetResult() | Out-Null
 
-    if($opens -eq -1){
-        $tcp=[Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,0)
-        $tcp.Start(); $bPort=$tcp.LocalEndpoint.Port; $tcp.Stop()
-        $tok=[guid]::NewGuid().ToString('N')
-        $http=[Net.HttpListener]::new()
-        $http.Prefixes.Add("http://127.0.0.1:$bPort/")
-        $http.Start()
-        [IO.File]::WriteAllText($stateFile,(@{port=$bPort;token=$tok;pid=$PID}|ConvertTo-Json -Compress),$utf)
-        try{
-            while($http.IsListening -and $socket.State -eq 'Open'){
-                $ctx=$http.GetContext()
-                $req=$ctx.Request; $resp=$ctx.Response
-                $sr=[IO.StreamReader]::new($req.InputStream,$utf)
-                $raw=$sr.ReadToEnd(); $sr.Dispose()
-                $payloadObj=@{ok=$false;error='Bad request';lines=@()}
-                try{
-                    $body=$raw | ConvertFrom-Json
-                    if($body.token -ne $tok){throw 'Unauthorized'}
-                    if($req.Url.AbsolutePath -eq '/stop'){
-                        $payloadObj=@{ok=$true;lines=@()}
-                        $outBytes=$utf.GetBytes(($payloadObj|ConvertTo-Json -Compress))
-                        $resp.ContentType='application/json'; $resp.OutputStream.Write($outBytes,0,$outBytes.Length); $resp.Close()
-                        break
-                    }
-                    if($req.Url.AbsolutePath -eq '/status'){
-                        $allTargets=@((Invoke-Protocol Target.getTargets).targetInfos | Where-Object {$_.type -eq 'page'})
-                        $tabs=@()
-                        foreach($t in $allTargets){
-                            if($owned.Contains($t.targetId) -or $t.targetId -eq $script:current){
-                                $tabs+=@{id=$t.targetId;title=$t.title;url=$t.url;owned=$owned.Contains($t.targetId);current=($t.targetId -eq $script:current)}
-                            }
-                        }
-                        $payloadObj=@{active=$true;port=$bPort;pid=$PID;controlledTabs=@($tabs)}
-                    }
-                    if($req.Url.AbsolutePath -eq '/run'){
-                        $lines=Invoke-Plan $body.steps ([int]$body.opens)
-                        $payloadObj=@{ok=$true;lines=@($lines)}
-                    }
-                }catch{
-                    $payloadObj=@{ok=$false;error=$_.Exception.Message;lines=@()}
+    if($steps[0].op -eq 'each'){
+        # one JSON line per page, so a dead address does not take the others with it
+        foreach($page in $steps){
+            try{
+                $said=@{ok=$true;text=((Invoke-Plan @($page.steps) 1) -join "`n")}
+                # short page + a bot check's own words: never handed over as the site's content, never worked around
+                if(Invoke-Page "(t=>t.length<1500&&/performing security verification|verify(ing)? (that )?you are (a )?human|checking your browser before|^just a moment/i.test(document.title+'\n'+t)||/^just a moment/i.test(document.title))(document.body?.innerText??'')"){
+                    throw 'Bot check: the site asks for a human, so its content was not read. Open it in your own browser: blood-pilot task brave'
                 }
-                $outBytes=$utf.GetBytes(($payloadObj|ConvertTo-Json -Compress -Depth 6))
-                $resp.ContentType='application/json; charset=utf-8'
-                $resp.OutputStream.Write($outBytes,0,$outBytes.Length); $resp.Close()
-            }
-        } finally {
-            $http.Stop()
-            Remove-Item $stateFile -Force -ErrorAction SilentlyContinue
+            }catch{$said=@{ok=$false;text=[string]$_.Exception.Message}}
+            [Console]::WriteLine((ConvertTo-Json $said -Compress))
         }
-    } else {
+    }else{
         $lines=Invoke-Plan $steps $opens
         foreach($ln in $lines){[Console]::WriteLine($ln)}
     }

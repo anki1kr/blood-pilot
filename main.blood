@@ -81,7 +81,8 @@ fn run_fast_args(exe: str, args: Vec<str>) -> bool needs { std.sys.Process } {
     }
 }
 
-fn run_fast(exe: str, bb_op: str, sel: str, attr: str, urls: Vec<str>, jobs: str) -> bool needs { std.sys.Process } {
+// what the fast engine printed, .None when it could not run; with several addresses, one JSON line for each
+fn run_fast(exe: str, bb_op: str, sel: str, attr: str, urls: Vec<str>, jobs: str) -> Option<str> needs { std.sys.Process } {
     let cmd = Vec.new<str>()
     if (bb_op == "scrape") {
         cmd.push("extract")
@@ -109,7 +110,146 @@ fn run_fast(exe: str, bb_op: str, sel: str, attr: str, urls: Vec<str>, jobs: str
     for i in 0..urls.len() {
         cmd.push(urls[i].clone())
     }
-    run_fast_args(exe, cmd)
+    let out = std.sys.Process.run_status(std.sys.Command {
+        program: exe.clone(), args: move cmd, cwd: ".",
+        stdout: std.sys.Stream.Capture, stderr: std.sys.Stream.Capture, timeout_ns: 0,
+    }) catch { std.sys.IoError { .. } => { return .None } }
+    let good = match out.status {
+        std.sys.Exit.Code { code } => code == 0,
+        _ => false,
+    }
+    if (!good && urls.len() == 1) { return .None }
+    .Some(out.stdout.clone())
+}
+
+// nothing where something was asked for: more likely a page this engine could not run than an empty one
+fn empty_result(bb_op: str, text: str) -> bool {
+    let t = text.trim()
+    // a site's "are you a bot" page is not its content either; Chrome decides, and says so
+    if (t.len() < 3000 && (t.contains("security verification") || t.contains("you are human") || t.contains("Checking your browser") || t.contains("Just a moment...") || (bb_op == "links" && t.contains("cloudflare.com")))) { return true }
+    if (bb_op == "scrape") { return t.len() == 0 || t.contains("{\"items\":[]}") }
+    if (bb_op == "links") { return t.len() == 0 || t == "[]" || t.contains("\"data\":[],") }
+    if (bb_op == "text" || bb_op == "markdown") { return t.len() == 0 || t.contains("\"content\":\"\"") }
+    false
+}
+
+// runs a plan in a headless Chrome of its own; its output is printed, or returned when `keep`
+fn run_chrome(address: str, plan: str, opens: u64, keep: bool) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.sys.Nonzero, NotFound } {
+    let tmp = std.os.env("TEMP")?
+    let pid = std.sys.Process.pid()
+    let script_path = "${tmp}\\blood-pilot-engine.ps1"
+    let plan_path = "${tmp}\\blood-pilot-plan-${pid}-${plan.len()}.json"
+    std.sys.Fs.write(script_path, std.bytes.of_str(transport()))?
+    std.sys.Fs.write(plan_path, std.bytes.of_str(plan))?
+    let cmd = Vec.new<str>()
+    cmd.push("-NoProfile")
+    cmd.push("-NonInteractive")
+    cmd.push("-File")
+    cmd.push(script_path)
+    cmd.push(std.enc.base64_str(std.bytes.of_str(address).view_of(), .Standard))
+    cmd.push("@${plan_path}")
+    cmd.push("${opens}")
+    let win = std.os.env("SystemRoot")?
+    let out = std.sys.Process.run(std.sys.Command {
+        program: "${win}/System32/WindowsPowerShell/v1.0/powershell.exe", args: move cmd, cwd: ".",
+        stdout: if (keep) { std.sys.Stream.Capture } else { std.sys.Stream.Inherit }, stderr: std.sys.Stream.Inherit, timeout_ns: 0,
+    })?
+    out.stdout.clone()
+}
+
+// the same reading by Chrome for the pages the fast engine could not do: one {ok,text} for each address
+fn read_in_chrome(urls: Vec<str>, bb_op: str, sel: str, attr: str) -> Vec<std.json.Value> needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.sys.Nonzero, NotFound, std.json.Bad } {
+    let act = "{\"op\":${quote(bb_op)}"
+    if (sel.len() > 0) {
+        let s = quote(sel)
+        // late content is the usual reason to be here
+        act = "{\"op\":\"wait\",\"selector\":${s},\"optional\":true},${act},\"selector\":${s}"
+    }
+    if (attr.len() > 0) { act = "${act},\"attribute\":${quote(attr)}" }
+    let plan = "["
+    for i in 0..urls.len() {
+        if (i > 0) { plan.push(",") }
+        let u = quote(urls[i])
+        plan.push("{\"op\":\"each\",\"steps\":[{\"op\":\"new\",\"url\":${u}},${act}}]}")
+    }
+    plan.push("]")
+    let raw = run_chrome("fresh", plan, 1, true)?
+    let got = Vec.new<std.json.Value>()
+    let start: u64 = 0
+    for i in 0..=raw.len() {
+        if (i == raw.len() || raw.byte(i) == 10) {
+            let line = raw[start..i].trim()
+            start = i + 1
+            if (line.len() > 0) { got.push(std.json.Value.parse(line.clone())?) }
+        }
+    }
+    got
+}
+
+// one page: the fast engine, then Chrome when that failed or found nothing
+fn read_page(exe: str, bb_op: str, sel: str, attr: str, url: str, jobs: str) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.sys.Nonzero, NotFound, std.json.Bad } {
+    let one = Vec.new<str>()
+    one.push(url.clone())
+    let quick = run_fast(exe, bb_op.clone(), sel.clone(), attr.clone(), one, jobs)
+    if (quick is .Some(said) && !empty_result(bb_op.clone(), said.clone())) {
+        std.sys.Stdio.write_out(said)?
+        return 0
+    }
+    let got = read_in_chrome(one, bb_op.clone(), sel, attr)?
+    if (got.len() == 0) { return 1 }
+    let text = j_str(got[0], "text")
+    if (!j_bool(got[0], "ok")) {
+        std.sys.Stdio.eprintln(text)
+        return 1
+    }
+    std.sys.Stdio.write_out(if (bb_op == "scrape") { "{\"items\":${text}}\n" } else { "${text}\n" })?
+    0
+}
+
+// up to 100 pages: JSON lines in the order given, each page's failure on its own line. True when all were read
+fn read_pages(exe: str, bb_op: str, sel: str, attr: str, urls: Vec<str>, jobs: str) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.sys.Nonzero, NotFound, std.json.Bad } {
+    let raw = run_fast(exe, bb_op.clone(), sel.clone(), attr.clone(), urls, jobs) ?? ""
+    let lines = Vec.new<str>()
+    let start: u64 = 0
+    for i in 0..raw.len() {
+        if (raw.byte(i) == 10) {
+            lines.push(raw[start..i].clone())
+            start = i + 1
+        }
+    }
+    let known = lines.len() == urls.len()
+    let again = Vec.new<str>()
+    for i in 0..urls.len() {
+        if (!known || lines[i].starts_with("{\"error\"") || empty_result(bb_op.clone(), lines[i].clone())) { again.push(urls[i].clone()) }
+    }
+    let got = Vec.new<std.json.Value>()
+    if (again.len() > 0) { got = read_in_chrome(again, bb_op.clone(), sel, attr)? }
+    let all = true
+    let out = ""
+    let k: u64 = 0
+    for i in 0..urls.len() {
+        if (k >= again.len() || again[k] != urls[i]) {
+            out.push(lines[i])
+            out.push("\n")
+            continue
+        }
+        let u = quote(urls[i])
+        let ok = k < got.len() && j_bool(got[k], "ok")
+        let text = if (k < got.len()) { j_str(got[k], "text") } else { "Chrome gave no answer" }
+        k += 1
+        if (!ok) {
+            all = false
+            out.push("{\"url\":${u},\"error\":{\"code\":\"failed\",\"message\":${quote(text)}}}\n")
+        } else if (bb_op == "scrape") {
+            out.push("{\"url\":${u},\"data\":{\"items\":${text}},\"engine\":\"chrome\"}\n")
+        } else if (bb_op == "text" || bb_op == "markdown" || bb_op == "html") {
+            out.push("{\"url\":${u},\"content\":${quote(text)},\"engine\":\"chrome\"}\n")
+        } else {
+            out.push("{\"url\":${u},\"data\":${text},\"engine\":\"chrome\"}\n")
+        }
+    }
+    std.sys.Stdio.write_out(out)?
+    all
 }
 
 fn valid_url(url: str) -> bool {
@@ -123,17 +263,23 @@ fn valid_op(kind: str) -> bool {
         || kind == "wait" || kind == "click" || kind == "fill"
         || kind == "select" || kind == "hover" || kind == "press"
         || kind == "scroll" || kind == "screenshot" || kind == "goto"
-        || kind == "back" || kind == "eval" || kind == "active"
+        || kind == "back" || kind == "eval" || kind == "active" || kind == "close" || kind == "upload"
+        || kind == "drag" || kind == "viewport" || kind == "errors"
 }
 
 pub fn main() -> u8 fails { std.sys.IoError, std.sys.Nonzero, std.Malformed, NotFound, std.json.Bad } {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let args = std.os.args()
         if (args.len() == 0 || args[0] == "help" || args[0] == "--help") {
-            std.sys.Stdio.write_out("Blood Pilot | read|markdown|html|links|images|tables|metadata|snapshot URL [CSS] | scrape URL CSS [attr] | screenshot URL out.png | pdf URL out.pdf | eval URL JS | batch urls.txt op [CSS] [attr] | run plan.json | task brave|PORT plan.json | session status|stop\n")?
+            std.sys.Stdio.write_out("Blood Pilot | read|markdown|html|links|images|tables|metadata|snapshot|errors URL [CSS] | scrape URL CSS [attr] | screenshot URL out.png [390x844] [full] | pdf URL out.pdf | eval URL JS | batch urls.txt op [CSS] [attr] | run plan.json | task brave|PORT plan.json | session status|stop | mcp [brave|PORT]\n")?
             return 0
         }
         let op = args[0]
+        if (op == "mcp" && args.len() <= 2) {
+            serve_mcp(if (args.len() == 2) { args[1].clone() } else { "brave" })?
+            return 0
+        }
+        if (op == "serve" && args.len() == 1) { return serve_bridge()? }
         if (op == "session" && args.len() == 2 && (args[1] == "stop" || args[1] == "status")) {
             let tmp = std.os.env("TEMP")?
             let state_path = "${tmp}\\blood-pilot-brave.json"
@@ -185,34 +331,22 @@ pub fn main() -> u8 fails { std.sys.IoError, std.sys.Nonzero, std.Malformed, Not
             if (fast.len() > 0) {
                 let one = Vec.new<str>()
                 one.push(args[1].clone())
-                if (run_fast(fast, "eval", args[2].clone(), "", one, jobs)) { return 0 }
+                if (run_fast(fast, "eval", args[2].clone(), "", one, jobs) is .Some(said)) {
+                    std.sys.Stdio.write_out(said)?
+                    return 0
+                }
             }
         }
-        if ((op == "images" && (args.len() == 2 || args.len() == 3)) && valid_url(args[1])) {
+        let kind = if (op == "scrape" || op == "images") { op.clone() } else { bb_op.clone() }
+        let one_page = args.len() >= 2 && valid_url(args[1]) && ((kind == "scrape" && (args.len() == 3 || args.len() == 4))
+            || (kind == "images" && args.len() <= 3)
+            || (bb_op.len() > 0 && (args.len() == 2 || (args.len() == 3 && selector_ok(bb_op)))))
+        if (one_page) {
             let fast = find_fast_engine()
             if (fast.len() > 0) {
-                let sel = if (args.len() == 3) { args[2].clone() } else { "" }
-                let one = Vec.new<str>()
-                one.push(args[1].clone())
-                if (run_fast(fast, "images", sel, "", one, jobs)) { return 0 }
-            }
-        }
-        if (op == "scrape" && (args.len() == 3 || args.len() == 4) && valid_url(args[1])) {
-            let fast = find_fast_engine()
-            if (fast.len() > 0) {
+                let sel = if (args.len() >= 3) { args[2].clone() } else { "" }
                 let attr = if (args.len() == 4) { args[3].clone() } else { "" }
-                let one = Vec.new<str>()
-                one.push(args[1].clone())
-                if (run_fast(fast, "scrape", args[2].clone(), attr, one, jobs)) { return 0 }
-            }
-        }
-        if (bb_op.len() > 0 && args.len() >= 2 && valid_url(args[1]) && (args.len() == 2 || (args.len() == 3 && selector_ok(bb_op)))) {
-            let fast = find_fast_engine()
-            if (fast.len() > 0) {
-                let sel = if (args.len() == 3) { args[2].clone() } else { "" }
-                let one = Vec.new<str>()
-                one.push(args[1].clone())
-                if (run_fast(fast, bb_op, sel, "", one, jobs)) { return 0 }
+                return read_page(fast, kind, sel, attr, args[1].clone(), jobs)?
             }
         }
         let plan = if (attached || op == "run") {
@@ -243,16 +377,16 @@ pub fn main() -> u8 fails { std.sys.IoError, std.sys.Nonzero, std.Malformed, Not
                                 if (!valid_url(line.clone())) { return 2 }
                                 urls.push(line.clone())
                                 if (urls.len() >= 100) {
-                                    if (!run_fast(fast, fast_kind.clone(), b_sel.clone(), b_attr.clone(), urls, jobs.clone())) { ok_all = false; break }
+                                    if (!(read_pages(fast, fast_kind.clone(), b_sel.clone(), b_attr.clone(), urls, jobs.clone())?)) { ok_all = false }
                                     urls.clear()
                                 }
                             }
                         }
                     }
                     if (ok_all && urls.len() > 0) {
-                        if (!run_fast(fast, fast_kind.clone(), b_sel.clone(), b_attr.clone(), urls, jobs.clone())) { ok_all = false }
+                        if (!(read_pages(fast, fast_kind.clone(), b_sel.clone(), b_attr.clone(), urls, jobs.clone())?)) { ok_all = false }
                     }
-                    if (ok_all) { return 0 }
+                    return if (ok_all) { 0u8 } else { 1u8 }
                 }
             }
             let action = quote(args[2])
@@ -281,9 +415,22 @@ pub fn main() -> u8 fails { std.sys.IoError, std.sys.Nonzero, std.Malformed, Not
             if (args.len() < 2 || (op == "scrape" && args.len() < 3)) { return 2 }
             let url = quote(args[1])
             let action = quote(op)
-            if (op == "screenshot" && args.len() == 3) {
+            if (op == "screenshot" && args.len() >= 3) {
                 let p = quote(args[2])
-                "[{\"op\":\"new\",\"url\":${url}},{\"op\":\"screenshot\",\"path\":${p}}]"
+                let size = ""
+                let full = false
+                for i in 3..args.len() {
+                    if (args[i] == "full") { full = true; continue }
+                    let x = args[i].find("x") catch { _ => 0 }
+                    let w = std.num.parse_u64(args[i][0..x]) ?? 0
+                    let h = std.num.parse_u64(args[i][x + 1..args[i].len()]) ?? 0
+                    if (x == 0 || w == 0 || h == 0) {
+                        std.sys.Stdio.eprintln("Expected a size like 390x844, or full")
+                        return 2
+                    }
+                    size = ",\"width\":${w},\"height\":${h}"
+                }
+                "[{\"op\":\"new\",\"url\":${url}${size}},{\"op\":\"screenshot\",\"path\":${p},\"full\":${full}}]"
             } else if (op == "eval" && args.len() == 3) {
                 let expr = quote(args[2])
                 "[{\"op\":\"new\",\"url\":${url}},{\"op\":\"eval\",\"expression\":${expr}}]"
@@ -294,53 +441,48 @@ pub fn main() -> u8 fails { std.sys.IoError, std.sys.Nonzero, std.Malformed, Not
             }
         }
         let steps = std.json.Value.parse(plan)?
-        if (!steps.is_array() || steps.len() == 0) { return 2 }
-        let opens: u64 = 0
-        for i in 0..steps.len() {
-            let step = steps.at(i)?
-            let kind = step.get("op")?.as_str() ?? ""
-            if (kind == "new" || kind == "goto") {
-                let url = step.get("url")?.as_str() ?? ""
-                if (!valid_url(url)) { return 2 }
-                if (kind == "new") { opens += 1 }
-            } else if (kind == "use") {
-                let url = step.get("url")?.as_str() ?? ""
-                if (url.len() > 0 && !valid_url(url)) { return 2 }
-            } else if (kind == "active") {
-                // attaches to currently focused tab
-            } else if (i == 0 || !valid_op(kind)) {
-                std.sys.Stdio.eprintln("Invalid step ${i}: ${kind}")
-                return 2
-            }
+        let bad = check_plan(steps, false)
+        if (bad.len() > 0) {
+            std.sys.Stdio.eprintln(bad)
+            return 2
         }
+        let opens = count_new(steps)
         if (attached && address == "brave") {
             let tmp_b = std.os.env("TEMP")?
             let state_b = "${tmp_b}\\blood-pilot-brave.json"
-            if (std.sys.Fs.exists(state_b) ?? false) {
-                let st_raw = strip_bom(std.sys.Fs.read_text(state_b)?)
-                let st = std.json.Value.parse(st_raw)?
-                let bport = j_u64(st, "port").to_u16()
-                let tok = quote(j_str(st, "token"))
-                if (bport > 0) {
-                    let body = "{\"token\":${tok},\"steps\":${plan},\"opens\":${opens}}"
-                    let resp = http_req(bport, "POST", "/run", body) catch { _ => "" }
-                    if (resp.len() > 0) {
-                        let parsed = std.json.Value.parse(resp)?
-                        let ok = j_bool(parsed, "ok")
-                        if (!ok) {
-                            let err = j_str(parsed, "error")
-                            std.sys.Stdio.eprintln(if (err.len() > 0) { err } else { "bridge error" })
+            let first = post_bridge(state_b.clone(), plan.clone(), opens)?
+            let resp = match first {
+                .Some(r) => r.clone(),
+                .None => {
+                    try {
+                        start_bridge(state_b.clone(), "${tmp_b}\\blood-pilot-brave.err")?
+                    } catch {
+                        std.sys.IoError { path, .. } => {
+                            std.sys.Stdio.eprintln(path)
                             return 1
-                        }
-                        let lines = parsed.get("lines")?
-                        for li in 0..lines.len() {
-                            let line = lines.at(li)?.as_str() ?? ""
-                            std.sys.Stdio.write_out("${line}\n")?
-                        }
-                        return 0
+                        },
+                        _ => ?,
                     }
-                }
+                    let second = post_bridge(state_b.clone(), plan.clone(), opens)?
+                    second ?? ""
+                },
             }
+            if (resp.len() == 0) {
+                std.sys.Stdio.eprintln("The bridge closed the connection; the plan may have partly run")
+                return 1
+            }
+            let parsed = std.json.Value.parse(resp)?
+            if (!j_bool(parsed, "ok")) {
+                let err = j_str(parsed, "error")
+                std.sys.Stdio.eprintln(if (err.len() > 0) { err } else { "bridge error" })
+                return 1
+            }
+            let lines = parsed.get("lines")?
+            for li in 0..lines.len() {
+                let line = lines.at(li)?.as_str() ?? ""
+                std.sys.Stdio.write_out("${line}\n")?
+            }
+            return 0
         }
         if (attached && address != "brave") {
             let cdp_port = (std.num.parse_u64(address) ?? 0).to_u16()
@@ -353,25 +495,7 @@ pub fn main() -> u8 fails { std.sys.IoError, std.sys.Nonzero, std.Malformed, Not
                 return 0
             }
         }
-        let tmp = std.os.env("TEMP")?
-        let pid = std.sys.Process.pid()
-        let script_path = "${tmp}\\blood-pilot-engine.ps1"
-        let plan_path = "${tmp}\\blood-pilot-plan-${pid}-${plan.len()}.json"
-        std.sys.Fs.write(script_path, std.bytes.of_str(transport()))?
-        std.sys.Fs.write(plan_path, std.bytes.of_str(plan))?
-        let cmd = Vec.new<str>()
-        cmd.push("-NoProfile")
-        cmd.push("-NonInteractive")
-        cmd.push("-File")
-        cmd.push(script_path)
-        cmd.push(std.enc.base64_str(std.bytes.of_str(address).view_of(), .Standard))
-        cmd.push("@${plan_path}")
-        cmd.push("${opens}")
-        let win = std.os.env("SystemRoot")?
-        let _ = std.sys.Process.run(std.sys.Command {
-            program: "${win}/System32/WindowsPowerShell/v1.0/powershell.exe", args: move cmd, cwd: ".",
-            stdout: std.sys.Stream.Inherit, stderr: std.sys.Stream.Inherit, timeout_ns: 0,
-        })?
+        let _ = run_chrome(address, plan, opens, false)?
         0
     }
 }

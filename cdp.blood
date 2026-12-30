@@ -84,29 +84,36 @@ fn http_req(port: u16, method: str, path: str, body: str) -> str needs { std.sys
     bytes_to_str(acc.view_of()[body_start..body_end])?
 }
 
-fn ws_connect(port: u16, path: str) -> (std.os.Fd, std.bytes.Bytes) needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
-    let addr = std.sys.SocketAddr.localhost(port)
-    let fd = std.sys.Net.connect(addr, .None)?
+// one receive with a deadline: a page stuck in alert() must not hang a long-lived process
+fn recv_chunk(fd: std.os.Fd, ms: i64) -> std.bytes.Bytes needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
+    try {
+        with_timeout(std.time.millis(ms)) {
+            let chunk = std.bytes.Bytes.with_capacity(65536)
+            let _ = std.sys.Net.recv_upto(fd, mut chunk, 65536)?
+            chunk
+        }
+    } catch {
+        std.tasks.Timeout => { fail std.sys.io(.TimedOut, "no reply from the browser") },
+        _ => ?,
+    }
+}
+
+fn ws_connect(port: u16, path: str, wait_ms: i64) -> (std.os.Fd, std.bytes.Bytes) needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
     errdefer std.sys.Net.close_quiet(move fd)
     let key = "dGhlIHNhbXBsZSBub25jZQ=="
     let req = "GET ${path} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ${key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
     std.sys.Net.send(fd, std.bytes.of_str(req).view_of())?
     let rx = std.bytes.Bytes.new()
-    let chunk = std.bytes.Bytes.with_capacity(65536)
     let hdr_end: i64 = -1
     while (hdr_end < 0) {
-        chunk.clear()
-        let n = std.sys.Net.recv_upto(fd, mut chunk, 65536)?
-        if (n == 0) {
-            fail std.sys.io(.UnexpectedEof, "ws handshake")
-        }
-        rx.push_bytes(chunk.view_of()[0..n])
+        let chunk = recv_chunk(fd, wait_ms)?
+        if (chunk.len() == 0) { fail std.sys.io(.UnexpectedEof, "ws handshake") }
+        rx.push_bytes(chunk.view_of())
         hdr_end = find_header_end(rx)
     }
     let hdrs = bytes_to_str(rx.view_of()[0..hdr_end.to_u64()])?
-    if (!hdrs.contains("101")) {
-        fail std.sys.io(.Other { code: 0 }, "ws upgrade rejected")
-    }
+    if (!hdrs.contains("101")) { fail std.sys.io(.Other { code: 0 }, "ws upgrade rejected") }
     let rest = bytes_drop_front(rx, hdr_end.to_u64() + 4)
     (move fd, move rest)
 }
@@ -144,23 +151,18 @@ fn ws_send_masked(fd: std.os.Fd, opcode: u8, payload: [u8]) needs { std.sys.Net 
     std.sys.Net.send(fd, frame.view_of())?
 }
 
-fn ws_ensure(fd: std.os.Fd, rx: std.bytes.Bytes, need: u64) -> std.bytes.Bytes needs { std.sys.Net } fails { std.sys.IoError } {
-    let cur = rx.clone()
-    let chunk = std.bytes.Bytes.with_capacity(65536)
-    while (cur.len() < need) {
-        chunk.clear()
-        let n = std.sys.Net.recv_upto(fd, mut chunk, 65536)?
-        if (n == 0) { fail std.sys.io(.UnexpectedEof, "ws closed") }
-        cur.push_bytes(chunk.view_of()[0..n])
+fn ws_ensure(fd: std.os.Fd, mut rx: std.bytes.Bytes, need: u64) needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
+    while (rx.len() < need) {
+        let chunk = recv_chunk(fd, 30000)?
+        if (chunk.len() == 0) { fail std.sys.io(.UnexpectedEof, "ws closed") }
+        rx.push_bytes(chunk.view_of())
     }
-    cur
 }
 
-fn ws_recv_text(fd: std.os.Fd, rx_in: std.bytes.Bytes) -> (str, std.bytes.Bytes) needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
-    let rx = rx_in.clone().clone()
+fn ws_recv_text(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> str needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
     let msg = std.bytes.Bytes.new()
     while (true) {
-        rx = ws_ensure(fd, rx, 2)?
+        ws_ensure(fd, mut rx, 2)?
         let b0 = rx.byte(0)
         let b1 = rx.byte(1)
         let fin = (b0 & 0x80u8) != 0
@@ -169,11 +171,11 @@ fn ws_recv_text(fd: std.os.Fd, rx_in: std.bytes.Bytes) -> (str, std.bytes.Bytes)
         let plen: u64 = (b1 & 0x7fu8).to_u64()
         let off: u64 = 2
         if (plen == 126) {
-            rx = ws_ensure(fd, rx, 4)?
+            ws_ensure(fd, mut rx, 4)?
             plen = (rx.byte(2).to_u64() << 8) | rx.byte(3).to_u64()
             off = 4
         } else if (plen == 127) {
-            rx = ws_ensure(fd, rx, 10)?
+            ws_ensure(fd, mut rx, 10)?
             plen = 0
             for k in 0..8 {
                 plen = (plen << 8) | rx.byte(2 + k).to_u64()
@@ -182,7 +184,7 @@ fn ws_recv_text(fd: std.os.Fd, rx_in: std.bytes.Bytes) -> (str, std.bytes.Bytes)
         }
         let mask_off = off
         if (masked) { off += 4 }
-        rx = ws_ensure(fd, rx, off + plen)?
+        ws_ensure(fd, mut rx, off + plen)?
         let part = std.bytes.Bytes.with_capacity(plen)
         if (masked) {
             for i in 0..plen {
@@ -201,74 +203,9 @@ fn ws_recv_text(fd: std.os.Fd, rx_in: std.bytes.Bytes) -> (str, std.bytes.Bytes)
             continue
         }
         msg.push_bytes(part.view_of())
-        if (fin) {
-            return (bytes_to_str(msg.view_of())?, rx)
-        }
+        if (fin) { return bytes_to_str(msg.view_of())? }
     }
     fail std.sys.io(.UnexpectedEof, "ws closed")
-}
-
-fn cdp_call(fd: std.os.Fd, rx_in: std.bytes.Bytes, seq: u64, method: str, params_json: str, sid: str) -> (std.json.Value, std.bytes.Bytes) needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, std.json.Bad, NotFound } {
-    let m = quote(method)
-    let frame = if (sid.len() > 0) {
-        let s = quote(sid)
-        "{\"id\":${seq},\"method\":${m},\"params\":${params_json},\"sessionId\":${s}}"
-    } else {
-        "{\"id\":${seq},\"method\":${m},\"params\":${params_json}}"
-    }
-    ws_send_masked(fd, 1u8, std.bytes.of_str(frame).view_of())?
-    let rx = rx_in.clone().clone()
-    while (true) {
-        let (raw, rx_next) = ws_recv_text(fd, rx)?
-        rx = rx_next
-        let parsed = std.json.Value.parse(raw)?
-        let id = parsed.get_view("id")
-        let match_id = match id {
-            .Some(v) => (v.as_u64() ?? 0) == seq,
-            .None => false,
-        }
-        if (match_id) {
-            let err_opt = parsed.get_view("error")
-            match err_opt {
-                .Some(e) => {
-                    let msg = j_str(e, "message")
-                    fail std.sys.io(.Other { code: 0 }, "${method}: ${msg}")
-                },
-                .None => {},
-            }
-            let res = parsed.get("result")?
-            return (move res, rx)
-        }
-    }
-    fail std.sys.io(.UnexpectedEof, "cdp closed")
-}
-
-fn cdp_eval_res(fd: std.os.Fd, rx_in: std.bytes.Bytes, seq_in: u64, sid: str, expr: str) -> (std.json.Value, std.bytes.Bytes, u64, str) needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, std.json.Bad, NotFound } {
-    let seq = seq_in + 1
-    let eq = quote(expr)
-    let params = "{\"expression\":${eq},\"awaitPromise\":true,\"returnByValue\":true}"
-    let (res, rx) = cdp_call(fd, rx_in, seq, "Runtime.evaluate", params, sid)?
-    let exc = res.get_view("exceptionDetails")
-    match exc {
-        .Some(ed) => {
-            let ex_v = ed.get("exception") catch { NotFound { .. } => std.json.Value.Null }
-            let desc = j_str(ex_v, "description")
-            let msg = if (desc.len() > 0) { desc } else { j_str(ed, "text") }
-            return (std.json.Value.Null, rx, seq, if (msg.len() > 0) { msg } else { "js exception" })
-        },
-        .None => {},
-    }
-    let val = res.get("result")?
-    let inner = val.get("value") catch { NotFound { .. } => std.json.Value.Null }
-    (move inner, rx, seq, "")
-}
-
-fn cdp_eval(fd: std.os.Fd, rx_in: std.bytes.Bytes, seq_in: u64, sid: str, expr: str) -> (std.json.Value, std.bytes.Bytes, u64) needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, std.json.Bad, NotFound } {
-    let (inner, rx, seq, err) = cdp_eval_res(fd, rx_in, seq_in, sid, expr)?
-    if (err.len() > 0) {
-        fail std.sys.io(.Other { code: 0 }, err)
-    }
-    (move inner, rx, seq)
 }
 
 fn parse_ws_url(ws: str) -> (u16, str) fails { std.Malformed } {
@@ -284,284 +221,4 @@ fn parse_ws_url(ws: str) -> (u16, str) fails { std.Malformed } {
     let port_u = std.num.parse_u64(rest[0..slash]) ?? 0
     if (port_u == 0 || port_u > 65535) { fail std.Malformed { at: 0 } }
     (port_u.to_u16(), rest[slash..rest.len()].clone())
-}
-
-fn run_cdp(port: u16, ws_path: str, plan_json: str, opens: u64, is_brave: bool) -> () needs { std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad, NotFound } {
-    let steps = std.json.Value.parse(plan_json)?
-    let (fd, rx) = ws_connect(port, ws_path)?
-    defer std.sys.Net.close_quiet(move fd)
-    let seq: u64 = 0
-    let owned = Vec.new<str>()
-    let sid = ""
-    let current = ""
-    let marker = "blood-agent-${port}-${opens}-${plan_json.len()}"
-    let js_src = page_js()
-    let plan_ok = false
-    let err_msg = ""
-    for i in 0..steps.len() {
-        let step = steps.at(i)?
-        let op = step.get("op")?.as_str() ?? ""
-        let step_err = ""
-        if (op == "new" || op == "use" || op == "active") {
-            if (sid.len() > 0) {
-                let clear_js = "document.getElementById('${marker}')?.remove();document.getElementById('${marker}-pill')?.remove();if(document.title.startsWith('[BP] '))document.title=document.title.slice(5);delete window['${marker}']"
-                let (_, rx_tmp, seq_tmp) = cdp_eval(fd, rx, seq, sid, clear_js) catch { _ => (std.json.Value.Null, std.bytes.Bytes.new(), seq) }
-                rx = rx_tmp
-                seq = seq_tmp
-                seq += 1
-                let sq = quote(sid)
-                let (_, rx_d) = cdp_call(fd, rx, seq, "Target.detachFromTarget", "{\"sessionId\":${sq}}", "")?
-                rx = rx_d
-                sid = ""
-            }
-            if (op == "use" || op == "active") {
-                seq += 1
-                let (t_res, rx_t) = cdp_call(fd, rx, seq, "Target.getTargets", "{}", "")?
-                rx = rx_t
-                let infos = t_res.get("targetInfos")?
-                let want_url = j_str(step, "url")
-                let found_id = ""
-                let found_cnt: u64 = 0
-                let last_page = ""
-                for j in 0..infos.len() {
-                    let info = infos.at(j)?
-                    let ty = j_str(info, "type")
-                    if (ty != "page") { continue }
-                    let tid = j_str(info, "targetId")
-                    let turl = j_str(info, "url")
-                    last_page = tid.clone()
-                    if (op == "use" && want_url.len() > 0) {
-                        if (turl == want_url) {
-                            found_id = tid.clone()
-                            found_cnt += 1
-                        }
-                    } else {
-                        seq += 1
-                        let tq = quote(tid)
-                        let (a_res, rx_a) = cdp_call(fd, rx, seq, "Target.attachToTarget", "{\"targetId\":${tq},\"flatten\":true}", "")?
-                        rx = rx_a
-                        let tsid = j_str(a_res, "sessionId")
-                        let (f_val, rx_f, seq_f) = cdp_eval(fd, rx, seq, tsid, "document.hasFocus()")?
-                        rx = rx_f
-                        seq = seq_f
-                        seq += 1
-                        let tsq = quote(tsid)
-                        let (_, rx_dt) = cdp_call(fd, rx, seq, "Target.detachFromTarget", "{\"sessionId\":${tsq}}", "")?
-                        rx = rx_dt
-                        if (f_val.as_bool() ?? false) {
-                            found_id = tid.clone()
-                            found_cnt = 1
-                            break
-                        }
-                    }
-                }
-                if (op == "use" && want_url.len() > 0) {
-                    if (found_cnt != 1) {
-                        err_msg = "Need exactly one matching tab"
-                        break
-                    }
-                    current = found_id
-                } else {
-                    current = if (found_id.len() > 0) { found_id } else { last_page }
-                    if (current.len() == 0) {
-                        err_msg = "No open page tab found"
-                        break
-                    }
-                }
-            } else {
-                if (owned.len() >= 3) {
-                    let old_id = owned[0].clone()
-                    seq += 1
-                    let oq = quote(old_id)
-                    let (_, rx_c) = cdp_call(fd, rx, seq, "Target.closeTarget", "{\"targetId\":${oq}}", "")?
-                    rx = rx_c
-                    let kept = Vec.new<str>()
-                    for k in 1..owned.len() { kept.push(owned[k].clone()) }
-                    owned = kept
-                }
-                seq += 1
-                let (c_res, rx_c) = cdp_call(fd, rx, seq, "Target.createTarget", "{\"url\":\"about:blank\"}", "")?
-                rx = rx_c
-                current = j_str(c_res, "targetId")
-                owned.push(current.clone())
-            }
-            seq += 1
-            let cq = quote(current)
-            let (at_res, rx_at) = cdp_call(fd, rx, seq, "Target.attachToTarget", "{\"targetId\":${cq},\"flatten\":true}", "")?
-            rx = rx_at
-            sid = j_str(at_res, "sessionId")
-            seq += 1
-            let (_, rx_ac) = cdp_call(fd, rx, seq, "Target.activateTarget", "{\"targetId\":${cq}}", "")?
-            rx = rx_ac
-            if (is_brave) {
-                let (_, rx_ti, seq_ti) = cdp_eval(fd, rx, seq, sid, "if(!document.title.startsWith('[BP] '))document.title='[BP] '+document.title") catch { _ => (std.json.Value.Null, std.bytes.Bytes.new(), seq) }
-                rx = rx_ti
-                seq = seq_ti
-            }
-            if (op == "new") {
-                let u = j_str(step, "url")
-                if (u != "about:blank") {
-                    seq += 1
-                    let uq = quote(u)
-                    let (n_res, rx_n) = cdp_call(fd, rx, seq, "Page.navigate", "{\"url\":${uq}}", sid)?
-                    rx = rx_n
-                    let et = j_str(n_res, "errorText")
-                    if (et.len() > 0) { fail std.sys.io(.Other { code: 0 }, et) }
-                    let ready = false
-                    for _p in 0..500 {
-                        let (rv, rx_r, seq_r) = cdp_eval(fd, rx, seq, sid, "location.href!=='about:blank' && document.readyState==='complete'")?
-                        rx = rx_r
-                        seq = seq_r
-                        if (rv.as_bool() ?? false) { ready = true; break }
-                        std.sys.Clock.sleep(std.time.millis(20))
-                    }
-                    if (!ready) { fail std.sys.io(.TimedOut, "Navigation timeout") }
-                }
-            }
-            continue
-        }
-        if (op == "goto") {
-            let u = j_str(step, "url")
-            seq += 1
-            let uq = quote(u)
-            let (n_res, rx_n) = cdp_call(fd, rx, seq, "Page.navigate", "{\"url\":${uq}}", sid)?
-            rx = rx_n
-            let et = j_str(n_res, "errorText")
-            if (et.len() > 0) { fail std.sys.io(.Other { code: 0 }, et) }
-            for _p in 0..500 {
-                let (rv, rx_r, seq_r) = cdp_eval(fd, rx, seq, sid, "document.readyState==='complete'")?
-                rx = rx_r
-                seq = seq_r
-                if (rv.as_bool() ?? false) { break }
-                std.sys.Clock.sleep(std.time.millis(20))
-            }
-            continue
-        }
-        if (op == "back") {
-            let (_, rx_b, seq_b) = cdp_eval(fd, rx, seq, sid, "history.back()")?
-            rx = rx_b
-            seq = seq_b
-            std.sys.Clock.sleep(std.time.millis(120))
-            for _p in 0..500 {
-                let (rv, rx_r, seq_r) = cdp_eval(fd, rx, seq, sid, "document.readyState==='complete'")?
-                rx = rx_r
-                seq = seq_r
-                if (rv.as_bool() ?? false) { break }
-                std.sys.Clock.sleep(std.time.millis(20))
-            }
-            continue
-        }
-        if (op == "screenshot") {
-            let out_path = j_str(step, "path")
-            seq += 1
-            let (s_res, rx_s) = cdp_call(fd, rx, seq, "Page.captureScreenshot", "{\"format\":\"png\"}", sid)?
-            rx = rx_s
-            let b64 = j_str(s_res, "data")
-            let png = std.enc.base64_decode_vec(std.bytes.of_str(b64).view_of(), .Standard)?
-            std.sys.Fs.write(out_path, png)?
-            continue
-        }
-        if (op == "press") {
-            let k = quote(j_str(step, "key"))
-            seq += 1
-            let (_, rx_k1) = cdp_call(fd, rx, seq, "Input.dispatchKeyEvent", "{\"type\":\"keyDown\",\"key\":${k},\"code\":${k}}", sid)?
-            rx = rx_k1
-            seq += 1
-            let (_, rx_k2) = cdp_call(fd, rx, seq, "Input.dispatchKeyEvent", "{\"type\":\"keyUp\",\"key\":${k},\"code\":${k}}", sid)?
-            rx = rx_k2
-            continue
-        }
-        let step_json = step.encode()
-        if (op == "wait") {
-            let sel = j_str(step, "selector")
-            let ms = j_u64(step, "ms")
-            if (sel.len() == 0 && ms > 0) {
-                std.sys.Clock.sleep(std.time.millis(ms.to_i64()))
-                continue
-            }
-            let ok_w = false
-            for _p in 0..500 {
-                let (rv, rx_r, seq_r) = cdp_eval(fd, rx, seq, sid, "(${js_src})(${step_json},'${marker}')")?
-                rx = rx_r
-                seq = seq_r
-                if (rv.as_bool() ?? false) { ok_w = true; break }
-                std.sys.Clock.sleep(std.time.millis(20))
-            }
-            if (!ok_w) { fail std.sys.io(.TimedOut, "Timeout waiting for ${sel}") }
-            continue
-        }
-        let (val, rx_v, seq_v, jerr) = cdp_eval_res(fd, rx, seq, sid, "(${js_src})(${step_json},'${marker}')")?
-        rx = rx_v
-        seq = seq_v
-        if (jerr.len() > 0) {
-            err_msg = jerr
-            break
-        }
-        if (op == "hover") {
-            let pt_s = val.as_str() ?? "{}"
-            let pt = std.json.Value.parse(pt_s)?
-            let x = pt.get("x")?.encode()
-            let y = pt.get("y")?.encode()
-            seq += 1
-            let (_, rx_m) = cdp_call(fd, rx, seq, "Input.dispatchMouseEvent", "{\"type\":\"mouseMoved\",\"x\":${x},\"y\":${y}}", sid)?
-            rx = rx_m
-        } else if (op == "click" || op == "fill") {
-            let pt_s = val.as_str() ?? "{}"
-            let pt = std.json.Value.parse(pt_s)?
-            let x = pt.get("x")?.encode()
-            let y = pt.get("y")?.encode()
-            seq += 1
-            let (_, rx_m1) = cdp_call(fd, rx, seq, "Input.dispatchMouseEvent", "{\"type\":\"mouseMoved\",\"x\":${x},\"y\":${y},\"button\":\"left\",\"clickCount\":1}", sid)?
-            rx = rx_m1
-            seq += 1
-            let (_, rx_m2) = cdp_call(fd, rx, seq, "Input.dispatchMouseEvent", "{\"type\":\"mousePressed\",\"x\":${x},\"y\":${y},\"button\":\"left\",\"clickCount\":1}", sid)?
-            rx = rx_m2
-            seq += 1
-            let (_, rx_m3) = cdp_call(fd, rx, seq, "Input.dispatchMouseEvent", "{\"type\":\"mouseReleased\",\"x\":${x},\"y\":${y},\"button\":\"left\",\"clickCount\":1}", sid)?
-            rx = rx_m3
-            if (op == "fill") {
-                let (fc, rx_fc, seq_fc) = cdp_eval(fd, rx, seq, sid, "window['${marker}'].target===document.activeElement")?
-                rx = rx_fc
-                seq = seq_fc
-                if (!(fc.as_bool() ?? false)) { fail std.sys.io(.Other { code: 0 }, "Focus changed") }
-                let (_, rx_sl, seq_sl) = cdp_eval(fd, rx, seq, sid, "document.activeElement.select()")?
-                rx = rx_sl
-                seq = seq_sl
-                let vq = quote(j_str(step, "value"))
-                seq += 1
-                let (_, rx_it) = cdp_call(fd, rx, seq, "Input.insertText", "{\"text\":${vq}}", sid)?
-                rx = rx_it
-            }
-        } else {
-            let out_s = val.as_str() ?? ""
-            if (!val.is_null()) {
-                if (val.is_str()) {
-                    std.sys.Stdio.write_out("${out_s}\n")?
-                } else {
-                    let enc = val.encode()
-                    std.sys.Stdio.write_out("${enc}\n")?
-                }
-            }
-        }
-    }
-    plan_ok = err_msg.len() == 0
-    if (sid.len() > 0) {
-        let clear_js = "document.getElementById('${marker}')?.remove();document.getElementById('${marker}-pill')?.remove();if(document.title.startsWith('[BP] '))document.title=document.title.slice(5);delete window['${marker}']"
-        let (_, rx_cl, seq_cl) = cdp_eval(fd, rx, seq, sid, clear_js) catch { _ => (std.json.Value.Null, std.bytes.Bytes.new(), seq) }
-        rx = rx_cl
-        seq = seq_cl
-    }
-    for k in 0..owned.len() {
-        let tid = owned[k].clone()
-        if (!plan_ok || (opens > 3 && tid != current)) {
-            seq += 1
-            let oq = quote(tid)
-            let (_, rx_cl2) = cdp_call(fd, rx, seq, "Target.closeTarget", "{\"targetId\":${oq}}", "") catch { _ => (std.json.Value.Null, std.bytes.Bytes.new()) }
-            rx = rx_cl2
-        }
-    }
-    if (!plan_ok) {
-        std.sys.Stdio.eprintln(err_msg)
-        fail std.sys.io(.Other { code: 0 }, err_msg)
-    }
 }
