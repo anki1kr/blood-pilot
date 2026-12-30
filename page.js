@@ -9,6 +9,11 @@ async (s,id,base)=>{
   const clean=t=>String(t??'').replace(/\s+/g,' ').trim()
   const cut=(t,n)=>t.length>n?t.slice(0,n)+'…':t
   const json=JSON.stringify
+  // the engine acts on this marker, so the page's own words must never contain it
+  const FRAME='[cross-origin frame '
+  const plain=t=>t.replaceAll(FRAME,'('+FRAME.slice(1))
+  const secret=e=>e.type==='password'||/cc-|one-time-code/.test(e.getAttribute('autocomplete')||'')
+  const shownValue=e=>secret(e)?'':e.value
   const sleep=ms=>new Promise(r=>setTimeout(r,ms))
   const ref=/^@e\d+$/.test(s.selector)
   const frameDoc=e=>{try{return e.tagName==='IFRAME'||e.tagName==='FRAME'?e.contentDocument:null}catch{return null}}
@@ -37,7 +42,7 @@ async (s,id,base)=>{
     // none on screen: wait for the first, and report it as hidden rather than offering hidden refs
     if(seen.length<2)return seen[0]||nodes[0]
     throw Error('Ambiguous selector '+sel+': '+seen.length+' matches, use one of '+
-      seen.slice(0,8).map(e=>refOf(e)+' "'+cut(clean(e.innerText||e.value||e.ariaLabel),30)+'"').join(', '))
+      seen.slice(0,8).map(e=>refOf(e)+' "'+cut(clean(e.innerText||shownValue(e)||labelOf(e)||e.placeholder||e.name),30)+'"').join(', '))
   }
   function byCss(css){
     try{const nodes=all(css);return nodes.length?nodes:deep(document,css)}
@@ -46,7 +51,7 @@ async (s,id,base)=>{
   // text=Label: what agents trained on other tools write. Exact name first, then a part of one.
   function byText(label){
     const want=clean(label.replace(/^["']|["']$/g,'')).toLowerCase()
-    const name=e=>clean(labelOf(e)||e.innerText||e.value||e.alt).toLowerCase()
+    const name=e=>clean(labelOf(e)||e.innerText||shownValue(e)||e.alt).toLowerCase()
     const shown=deep(document,'body *').filter(e=>!SKIP.has(e.tagName)&&e.checkVisibility({visibilityProperty:true}))
     for(const match of [n=>n===want,n=>n.includes(want)]){
       const found=shown.filter(e=>match(name(e)))
@@ -91,7 +96,6 @@ async (s,id,base)=>{
     if(!n&&!/^(INPUT|SELECT|TEXTAREA)$/.test(e.tagName)&&kind!=='editable')n=clean(e.innerText||e.textContent)||e.querySelector('img[alt]')?.alt||e.querySelector('svg title')?.textContent
     return cut(clean(n||e.placeholder||e.title||e.getAttribute('name')||e.id||e.getAttribute('href')||e.classList[0]),kind==='link'||kind==='clickable'?140:80)
   }
-  const secret=e=>e.type==='password'||/cc-|one-time-code/.test(e.getAttribute('autocomplete')||'')
   function facts(e,kind){
     const f={}
     if(e.tagName==='SELECT'){
@@ -114,7 +118,7 @@ async (s,id,base)=>{
   function outline(root){
     const lines=[],found=[]
     let line=''
-    const flush=()=>{const t=clean(line);if(t&&!/^(-|#+|\|)$/.test(t))lines.push(t);line=''}
+    const flush=()=>{const t=plain(clean(line));if(t&&!/^(-|#+|\|)$/.test(t))lines.push(t);line=''}
     function walk(e,inPointer,silent){
       if(e.tagName==='BR'){flush();return}
       if(SKIP.has(e.tagName)||(typeof e.id==='string'&&e.id.startsWith(id)))return
@@ -147,12 +151,12 @@ async (s,id,base)=>{
       if(/^I?FRAME$/.test(e.tagName)&&!inner){
         // the engine replaces this line with what the frame shows
         const r=e.getBoundingClientRect()
-        if(shown&&r.height>40&&r.width>40){flush();lines.push('[cross-origin frame '+refOf(e)+': '+cut(e.src,100)+']')}
+        if(shown&&r.height>40&&r.width>40){flush();lines.push(FRAME+refOf(e)+': '+plain(cut(e.src,100))+']')}
         return
       }
       // which frame the words below came from, by the name its author gave it
       const label=inner&&shown&&clean(e.name||e.title||e.id)
-      if(label){flush();lines.push('[frame "'+cut(label,60)+'"]')}
+      if(label){flush();lines.push('[frame "'+plain(cut(label,60))+'"]')}
       const kids=inner?[inner]:e.shadowRoot?e.shadowRoot.childNodes:e.tagName==='SLOT'&&e.assignedNodes().length?e.assignedNodes():e.childNodes
       // a label's words are already the name of its control, when that control is on the page to carry them
       const quiet=silent||(e.tagName==='LABEL'&&e.control?.checkVisibility())
@@ -169,11 +173,11 @@ async (s,id,base)=>{
   function view(root){
     const {lines,found}=outline(root)
     if(s.format==='json')return json(found)
-    const head=s.inner?'':cut(document.title.replace(/^\[BP\] /,''),120)+' — '+location.href+'\n'
+    const head=s.inner?'':plain(cut(clean(document.title.replace(/^\[BP\] /,'')),120))+' — '+location.href+'\n'
     if(s.find){
       const want=String(s.find).toLowerCase().split('|').map(clean).filter(Boolean)
       const keep=new Set()
-      lines.forEach((l,i)=>{if(l.startsWith('[cross-origin frame '))keep.add(i);else if(i>=(s.from||0)&&want.some(w=>l.toLowerCase().includes(w)))for(let k=Math.max(0,i-1);k<=Math.min(lines.length-1,i+2);k++)keep.add(k)})
+      lines.forEach((l,i)=>{if(l.startsWith(FRAME))keep.add(i);else if(i>=(s.from||0)&&want.some(w=>l.toLowerCase().includes(w)))for(let k=Math.max(0,i-1);k<=Math.min(lines.length-1,i+2);k++)keep.add(k)})
       // a paragraph is cut to the words around its first match, at spaces so no @eN ref is halved
       const near=l=>{
         if(l.length<=300)return l

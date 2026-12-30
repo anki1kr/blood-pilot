@@ -278,7 +278,10 @@ fn frame_of(s: Session, selector: str) -> i64 {
 
 // finds the frame behind the element `owner` and gets a place to run page.js in it
 fn open_frame(fd: std.os.Fd, mut s: Session, owner: str, parent: i64) -> i64 needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, std.json.Bad, NotFound } {
-    let n = owner[2..owner.len()].clone()
+    // only a number may reach the expression below: `owner` is read out of page text
+    if (!owner.starts_with("@e")) { fail std.sys.io(.Other { code: 0 }, "no frame") }
+    let n = std.num.parse_u64(owner[2..owner.len()]) ?? 0
+    if (n == 0) { fail std.sys.io(.Other { code: 0 }, "no frame") }
     let psid = frame_sid(s, parent)
     let w = world(s, parent)
     let el = cdp_call(fd, mut s, "Runtime.evaluate", "{\"expression\":\"window['${s.marker}'].refs[${n}]\"${w}}", psid.clone())?.get("result")?
