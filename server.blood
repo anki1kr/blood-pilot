@@ -9,6 +9,11 @@ fn check_plan(steps: std.json.Value, tab_open: bool) -> str {
     for i in 0..steps.len() {
         let step = steps.at(i) catch { _ => std.json.Value.Null }
         let kind = j_str(step, "op")
+        if (step.get_view("ready") is .Some(_)) {
+            if (j_str(step, "ready").trim().len() == 0 || !(kind == "new" || kind == "goto" || kind == "fill" || kind == "click" || kind == "select" || kind == "press")) {
+                return "Step ${i}: ready needs a CSS selector on new, goto, fill, click, select or press"
+            }
+        }
         let url = j_str(step, "url")
         if (kind == "new" || kind == "goto") {
             if (!valid_url(url.clone())) { return "Invalid URL in step ${i}" }
@@ -128,12 +133,12 @@ fn tool_reply(id: str, text: str, failed: bool) needs { std.sys.Stdio } fails { 
 }
 
 fn tools_json() -> str {
-    let help = quote("Drive the browser with a list of steps, run in order. Open or pick a tab first: {op:new,url} | {op:use,url} (tab already open) | {op:active} (focused tab); later calls stay on it. A call that reads nothing replies with the page: its text, with controls as @eN button|input|select \"name\" (a link is just @eN \"name\"), so do not ask for a snapshot after acting; a failed step replies with the page too. Read: snapshot{selector?, find:\"words|other\" for matching lines only, from}, text, markdown, links, tables, images, metadata, html, errors (page console), scrape{selector,attribute|fields}, eval{expression} (only for what the page text does not show; read the page first). Act: click|hover{selector}, fill{selector,value}, select{selector,value}, press{key}, upload{selector,path}, scroll{pixels} or {selector,count} (scrolls a list that loads more until count items are there), drag{selector,to}, wait{selector|text|ms}, goto{url}, back, close, screenshot{path,full}, viewport{width,height} (phone layout up to 600 wide; new takes them too; no width = normal). selector is @eN, CSS or text=Label. Each step already waits for its element, page loads and requests, so skip wait{ms}. alert/confirm are dismissed unless the step has dialog:\"accept\". fast:true skips the visible cursor.")
-    "{\"tools\":[{\"name\":\"run\",\"description\":${help},\"inputSchema\":{\"type\":\"object\",\"properties\":{\"steps\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\"},\"url\":{\"type\":\"string\"},\"selector\":{\"type\":\"string\"},\"value\":{\"type\":\"string\"},\"expression\":{\"type\":\"string\"}},\"required\":[\"op\"]}}},\"required\":[\"steps\"]}},{\"name\":\"status\",\"description\":\"List the tabs this server opened or controls.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}]}"
+    let help = quote("Drive the browser with a list of steps, run in order. Open or pick a tab first: {op:new,url} | {op:use,url} (tab already open) | {op:active} (focused tab); later calls stay on it. A call that reads nothing replies with the page: its text, with controls as @eN button|input|select \"name\" (a link is just @eN \"name\"), so do not ask for a snapshot after acting; a failed step replies with the page too. Read: snapshot{selector?, find:\"words|other\" for matching lines only, from}, text, markdown, links, tables, images, metadata, html, errors (page console), scrape{selector,attribute|fields}, eval{expression} (only for what the page text does not show; read the page first). Act: click|hover{selector}, fill{selector,value}, select{selector,value}, press{key}, upload{selector,path}, scroll{pixels} or {selector,count} (scrolls a list that loads more until count items are there), drag{selector,to}, wait{selector|text|ms}, goto{url}, back, close, screenshot{path,full}, viewport{width,height} (phone layout up to 600 wide; new takes them too; no width = normal). selector is @eN, CSS or text=Label. Each step already waits for its element, page loads and requests, so skip wait{ms}. alert/confirm are dismissed unless the step has dialog:\"accept\". fast:true skips the visible cursor. On new/goto/fill/click/select/press, ready is an optional CSS selector visible only on success in this tab. It replaces the quiet wait. Omit for popups or unknown pages.")
+    "{\"tools\":[{\"name\":\"run\",\"description\":${help},\"inputSchema\":{\"type\":\"object\",\"properties\":{\"steps\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\"},\"url\":{\"type\":\"string\"},\"selector\":{\"type\":\"string\"},\"value\":{\"type\":\"string\"},\"ready\":{\"type\":\"string\"},\"expression\":{\"type\":\"string\"}},\"required\":[\"op\"]}}},\"required\":[\"steps\"]}},{\"name\":\"status\",\"description\":\"List the tabs this server opened or controls.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}]}"
 }
 
 // answers everything that needs no browser and returns the next tool call; .None at end of input
-fn next_call(mut buf: std.bytes.Bytes) -> Option<Call> needs { std.sys.Stdio } fails { std.sys.IoError } {
+fn next_call(mut buf: std.bytes.Bytes, native: bool) -> Option<Call> needs { std.sys.Stdio } fails { std.sys.IoError } {
     while (true) {
         let got = next_line(mut buf)?
         let .Some(line) = got else { break }
@@ -157,15 +162,21 @@ fn next_call(mut buf: std.bytes.Bytes) -> Option<Call> needs { std.sys.Stdio } f
         } else if (method == "ping") {
             rpc(id, "\"result\":{}")?
         } else if (method == "tools/list") {
-            rpc(id, "\"result\":${tools_json()}")?
+            let tools = if (native) { native_tools() } else { tools_json() }
+            rpc(id, "\"result\":${tools}")?
         } else if (method == "tools/call") {
             let name = j_str(params, "name")
-            if (name != "run" && name != "status") {
+            let allowed = if (native) {
+                name == "act" || name == "observe" || name == "extract" || name == "run"
+            } else { name == "run" || name == "status" }
+            if (!allowed) {
                 tool_reply(id, "Unknown tool: ${name}", true)?
                 continue
             }
             let args = params.get("arguments") catch { NotFound { .. } => std.json.Value.Null }
-            let steps = args.get("steps") catch { _ => std.json.Value.Null }
+            let steps = if (native && (name == "observe" || name == "extract")) {
+                if (args.is_null()) { std.json.Value.parse("{}") catch { _ => std.json.Value.Null } } else { args.clone() }
+            } else { args.get("steps") catch { NotFound { .. } => std.json.Value.Null } }
             return .Some(Call { id: move id, name: move name, steps: move steps })
         } else {
             rpc(id, "\"error\":{\"code\":-32601,\"message\":\"Method not found\"}")?
@@ -239,6 +250,11 @@ fn mcp_linked(target: str, mut buf: std.bytes.Bytes, mut kept: Vec<str>, move fi
         spans: Vec.new<Span>(),
         inflight: Vec.new<str>(), heard: Vec.new<str>(),
     }
+    // Detect headless Chrome once per connection. Brave keeps its visible pointer.
+    if (!s.brave) {
+        let version = (try cdp_call(fd, mut s, "Browser.getVersion", "{}", "")).ok() ?? std.json.Value.Null
+        s.headless = j_str(version, "userAgent").contains("HeadlessChrome/")
+    }
     // after a dropped link: back to the same tab, first in the list, when it is still open
     if (kept.len() > 0) {
         for i in 1..kept.len() { s.owned.push(kept[i].clone()) }
@@ -253,7 +269,7 @@ fn mcp_linked(target: str, mut buf: std.bytes.Bytes, mut kept: Vec<str>, move fi
             for i in 0..s.owned.len() { if (kept.len() > 0) { kept.push(s.owned[i].clone()) } }
             return false
         }
-        let got = next_call(mut buf)?
+        let got = next_call(mut buf, false)?
         let .Some(next) = got else { break }
         call = move next
     }
@@ -266,7 +282,7 @@ fn serve_mcp(target: str) needs { std.sys.Net, std.tasks.Tasks, std.sys.Clock, s
     let buf = std.bytes.Bytes.new()
     let kept = Vec.new<str>()
     while (true) {
-        let got = next_call(mut buf)?
+        let got = next_call(mut buf, false)?
         let .Some(call) = got else { break }
         if (call.name == "status") {
             tool_reply(call.id.clone(), "{\"active\":false,\"controlledTabs\":[]}", false)?

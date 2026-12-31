@@ -228,6 +228,25 @@ try:
     run([dict(op='new',url=url+'phone')]); links[-1].shutdown(socket.SHUT_RDWR)
     assert 'connection lost' in run([dict(op='text')],False)
     assert run([dict(op='eval',expression='location.pathname')])=='/phone'
+    # Check the cursor during the plan, before run_plan clears its marks.
+    cursor = dict(op='eval', expression="document.querySelector('[id$=-pill]') ? 'shown' : 'hidden'")
+    for options, expected in [({}, 'hidden'), ({'fast': False}, 'shown'), ({'delay': 10}, 'shown')]:
+        assert run([dict(op='click', selector='p', **options), cursor]) == expected, options
+    print('PASS: numeric headless MCP cursor default and overrides')
+    assert 'ready needs' in run([dict(op='click',selector='p',ready=' ')],False)
+    assert 'entered Ada' in run([
+        dict(op='goto',url=url+'rich',ready='#q'),
+        dict(op='fill',selector='#q',value='Ada',ready='#q:focus'),
+        dict(op='press',key='Enter',ready='#out:not(:empty)'),
+        dict(op='text',selector='#out')])
+    run([dict(op='eval',expression="""document.body.innerHTML='<button>Run</button><p hidden>old</p>';
+        document.querySelector('button').onclick=()=>setTimeout(()=>{
+          const p=document.querySelector('p'); p.textContent='delayed'; p.hidden=false
+        },190);true""")])
+    assert run([dict(op='click',selector='button',ready='p'),dict(op='text',selector='p')])=='delayed'
+    assert 'Timeout waiting for ready' in run([dict(op='click',selector='button',ready='#absent')],False)
+    assert run([dict(op='text',selector='p')])=='delayed'
+    print('PASS: explicit ready, delayed visibility, timeout and recovery')
     run([dict(op='close')]); mcp.stdin.close(); assert mcp.wait(10)==0; mcp=main
     print('PASS: back on the same tab after a dropped connection')
     # scraping: a list that arrives late, and a dead address between two good ones

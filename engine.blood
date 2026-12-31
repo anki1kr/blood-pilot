@@ -29,6 +29,7 @@ pub struct Session {
     seq: u64 = 0,
     sid: str = "",
     current: str = "",
+    headless: bool = false,
     drew: bool = false,
     dead: bool = false,
     // the attached tab stopped answering (open dialog, busy loop): skip cleanup on it until it answers
@@ -636,6 +637,10 @@ fn settle(fd: std.os.Fd, mut s: Session) needs { std.sys.Net, std.tasks.Tasks, s
     if (s.acted_in >= 0) {
         let _ = eval_at(fd, mut s, s.acted_in, quiet.clone()) catch { _ => std.json.Value.Null }
     }
+    finish_action(fd, mut s)?
+}
+
+fn finish_action(fd: std.os.Fd, mut s: Session) needs { std.sys.Net, std.tasks.Tasks, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad, NotFound } {
     unwatch(fd, mut s)
     if (s.before.len() == 0) { return }
     let infos = page_targets(fd, mut s)?
@@ -910,8 +915,29 @@ fn run_plan(fd: std.os.Fd, mut s: Session, steps: std.json.Value, opens: u64, ke
     try {
         for i in 0..steps.len() {
             let step = steps.at(i)?
+            // Skip only the pointer animation. Explicit fast and delay options win.
+            let action = j_str(step, "op")
+            if (s.headless && (action == "click" || action == "fill" || action == "hover" || action == "drag")) {
+                let fast = step.get("fast") catch { NotFound { .. } => std.json.Value.Null }
+                let delay = step.get("delay") catch { NotFound { .. } => std.json.Value.Null }
+                if (!fast.is_bool() && delay.is_null()) {
+                    let raw = step.encode()
+                    step = std.json.Value.parse("{\"fast\":true,${raw[1..raw.len()]}")?
+                }
+            }
             at = "step ${i} (${j_str(step, "op")}): "
             run_step(fd, mut s, step, mut out, mut fresh)?
+            // Explicit top-level postcondition replaces the quiet window.
+            let ready = j_str(step, "ready")
+            if (s.agent && ready.len() > 0 && s.acted) {
+                let css = quote(ready)
+                let expr = "Array.from(document.querySelectorAll(${css})).some(e=>e.checkVisibility({opacityProperty:true,visibilityProperty:true}))"
+                if (!(wait_true(fd, mut s, expr)?)) {
+                    fail std.sys.io(.TimedOut, "Timeout waiting for ready selector")
+                }
+                s.acted = false
+                finish_action(fd, mut s)?
+            }
         }
         settle(fd, mut s)?
     } catch {

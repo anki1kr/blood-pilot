@@ -16,6 +16,9 @@ Use `blood-pilot` for browser automation and scraping on Windows (zero Node/Pyth
 - **Live user Brave (`brave://inspect/#remote-debugging`):** `blood-pilot task brave <plan.json>`. Waits up to 120 s for the one-time **Allow** click in Brave, then stays connected through a persistent local bridge so repeated commands reuse the same WebSocket without re-prompting.
 - **MCP (fastest for many steps):** register `blood-pilot mcp` as a stdio MCP server; tools `run {steps}` and `status` use the same plan steps, stay on the tab between calls and keep `@e1` refs. A call that reads nothing replies with the page (text plus `@eN` controls), so do not ask for a snapshot after acting. `confirm`/`alert` are dismissed unless the step has `"dialog":"accept"`; new tabs are followed. A failed step replies with the page too. `selector` is `@eN`, CSS or `text=Label`; frames from other sites are read and clickable by `@eN`. Connects to Brave on the first call.
 
+- **Known result in Chrome or Brave MCP:** use `ready` on new, goto, fill, click, select or press only when a visible top-level CSS selector proves success. It replaces the usual quiet wait. Omit it for popups, frames and uncertain transitions.
+- **Native Blood Browser:** `blood-pilot mcp blood` requires an MCP-enabled `blood-browser-mcp.exe`. Use `act` with ordered steps, `observe` with optional case-sensitive `find`, and `extract` with a selector or schema. This mode has its own refs and waits. Check the page after errors before retrying.
+
 ## Commands
 
 ```powershell
