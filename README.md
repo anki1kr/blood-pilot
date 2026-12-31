@@ -2,7 +2,9 @@
 
 # Blood Pilot
 
-**Drive a browser from PowerShell or an AI agent.** Read a catalog, fill a form and return the result as text. Blood Pilot is a Windows CLI and MCP server written in [Blood](https://github.com/context-dot-dev/blood). Chrome, Brave or Blood Browser loads the page.
+[![Windows build and browser tests](https://github.com/anki1kr/blood-pilot/actions/workflows/windows.yml/badge.svg?branch=main)](https://github.com/anki1kr/blood-pilot/actions/workflows/windows.yml)
+
+**Drive a browser from PowerShell or an AI agent.** Read a catalog, fill a form and return the result as text. Blood Pilot is a Windows CLI and MCP server written in [Blood](https://github.com/anomalyco/blood). Chrome, Brave or Blood Browser loads the page.
 
 [Build](#build) · [Try a workflow](#try-a-workflow) · [Connect an agent](#connect-an-agent) · [Performance](#performance) · [Command reference](REFERENCE.md)
 
@@ -12,6 +14,37 @@ blood-pilot scrape https://books.toscrape.com/ h1
 ```json
 {"items":["All products"]}
 ```
+
+## See it work
+
+Blood Pilot fills the search box, waits for the catalog to return a match and opens the book. The pointer labels come from the running tool. This recording uses a local demo catalog and longer cursor delays so you can follow each click.
+
+![Blood Pilot searches for Atlas and opens Atlas of the North in a demo catalog](assets/catalog.gif)
+
+[Watch or download the MP4](assets/catalog.mp4) · [View the result screenshot](assets/result.png) · [Build and review workflow](CONTRIBUTING.md)
+
+<details>
+<summary><strong>Show the MCP steps behind the recording</strong></summary>
+
+With the demo catalog already attached, these two calls to `run` read the result and then the title.
+
+```json
+{"steps":[
+  {"op":"fill","selector":"input","value":"Atlas","delay":900,"label":"Search field"},
+  {"op":"click","selector":"button","delay":1200,"label":"Search"},
+  {"op":"wait","selector":"#result"},
+  {"op":"text","selector":"#result"}
+]}
+```
+
+```json
+{"steps":[
+  {"op":"click","selector":"#result a","delay":1350,"label":"Open book"},
+  {"op":"text","selector":"h1"}
+]}
+```
+
+</details>
 
 ## What Blood Pilot adds
 
@@ -24,6 +57,8 @@ blood-pilot scrape https://books.toscrape.com/ h1
 The agent can read controls directly from the page. Screenshots are optional. A snapshot might show `@e4 input "Your name"` and `@e6 button "Search"`. Those refs belong to that page.
 
 ## Build
+
+For a tested binary, open a successful [Windows run on main](https://github.com/anki1kr/blood-pilot/actions/workflows/windows.yml?query=branch%3Amain) and download the `blood-pilot-windows-x64` artifact. Extract the outer archive to find the CLI ZIP and its SHA-256 checksum. [Verification instructions](CONTRIBUTING.md#verify-a-download)
 
 Use PowerShell on Windows with the Blood compiler and Node.js installed. Run these commands from the repository root.
 

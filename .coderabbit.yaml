@@ -1,0 +1,20 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+language: en-US
+reviews:
+  profile: chill
+  request_changes_workflow: false
+  auto_review:
+    enabled: true
+    drafts: false
+  path_filters:
+    - "!assets/**"
+    - "!tmp/**"
+  path_instructions:
+    - path: "**/*.blood"
+      instructions: "Prioritize CDP timeouts, tool response IDs, untrusted page input, secret redaction, tab ownership and recovery without replaying writes."
+    - path: "page.js"
+      instructions: "Check focus, frame coordinates, hidden fields, blocked clicks and stale references."
+    - path: "bench/**"
+      instructions: "Flag comparisons with unequal correctness or omitted failures. Keep raw user data out of commits."
+    - path: ".github/workflows/**"
+      instructions: "Check least privilege, immutable pins, checksum validation and PR isolation."
