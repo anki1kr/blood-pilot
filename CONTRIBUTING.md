@@ -4,14 +4,41 @@
 
 Use a synthetic page to reproduce the change. Include the command, expected answer and failure case. Keep scraped data, browser profiles and raw benchmark logs local.
 
-The [Windows workflow](.github/workflows/windows.yml) checks tracked files, Markdown examples, local links and JavaScript syntax. It verifies the SHA-256 of the compiler and Blood Browser downloads, builds the CLI and runs `verify.py` against isolated Chrome. The Actions summary suggests checks based on the files in the PR. PR jobs have read-only repository permissions. Dependabot checks action pins monthly.
+## Merge requirements
+
+Open a pull request against `main`. Resolve review threads and keep the branch current with its base. The [Windows workflow](.github/workflows/windows.yml) runs the following checks on every PR, including documentation changes.
+
+| Required checks | Scope |
+| --- | --- |
+| Check privacy, docs, syntax | Block specified local artifacts, check relative file links and JSON examples, parse Python and JavaScript |
+| Workflow lint | Run actionlint on GitHub Actions definitions |
+| Windows build | Verify compiler and browser downloads by SHA-256 and build one shared test executable |
+| Test integration | Run the full Python suite with isolated Chrome, including real fallback, timeout and credential masking checks |
+| Test controls, navigation | Check obstructed clicks, dialogs, forms, uploads, stale refs, long pages and tab ownership |
+| Test frames, recovery | Exercise nested frames, drag, delayed requests, touch, lost input and a disconnected CDP session |
+| Test batch | Preserve order, duplicate URLs and the trailing chunk after a failed row |
+| Test native, protocol | Exercise the adapter against a local stdio double and check malformed requests, notifications and reply IDs |
+| ZIP integrity | Verify an explicit file list, archive bytes and startup of the extracted CLI |
+| Merge gate | Require success from all five upstream job groups, including every matrix entry |
+
+PR workflows have read-only repository permissions. Matrix entries continue independently after failures. The Actions summary suggests checks based on changed files. Dependabot checks action pins monthly. When renaming checks, update the GitHub ruleset in sync. Re-run outdated PRs against the current main branch.
+
+## Local verification
 
 To run the local checks from a source checkout, use the [build instructions](README.md#build), install Blood Browser 0.1.12 and Chrome, then run these commands.
 
 ```powershell
 python .github/check.py
 python verify.py
+if ($LASTEXITCODE) { throw 'Integration failed' }
+foreach ($suite in 'controls','navigation','frames','recovery','batch','native','protocol') {
+  node "tests/$suite.mjs"
+  if ($LASTEXITCODE) { throw "$suite failed" }
+}
+python .github/package.py
 ```
+
+Use Node 22.4 or newer for the built-in WebSocket client. The native adapter test uses a synthetic child. Run `node bench/native-check.mjs` separately for a smoke test against an MCP-enabled Blood Browser and a public catalog. The integration suite simulates Brave with a temporary Chrome profile.
 
 ## Optional review services
 

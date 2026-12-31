@@ -10,15 +10,15 @@ export const sleep = ms => new Promise(r => setTimeout(r, ms))
 export async function chrome(url) {
   fs.mkdirSync(DIR, {recursive:true})
   const tmp = fs.mkdtempSync(path.join(DIR,'client-'))
-  const profile = path.join(tmp, 'profile')
+  const profile = path.join(tmp, 'BraveSoftware', 'Brave-Browser', 'User Data')
   const portFile = path.join(profile, 'DevToolsActivePort')
 
   const proc = spawn(process.env.ProgramFiles + '\\Google\\Chrome\\Application\\chrome.exe',
     ['--headless=new', '--disable-background-networking', '--no-first-run', '--remote-debugging-port=0', `--user-data-dir=${profile}`, url], { stdio: 'ignore' })
   for (let i = 0; i < 200 && !fs.existsSync(portFile); i++) await sleep(50)
   await sleep(500)
-  const [port] = fs.readFileSync(portFile, 'utf8').split(/\r?\n/)
-  return { proc, port, http: `http://127.0.0.1:${port}`, tmp }
+  const [port, endpoint] = fs.readFileSync(portFile, 'utf8').split(/\r?\n/)
+  return { proc, port, ws: `ws://127.0.0.1:${port}${endpoint}`, env: {...process.env, LOCALAPPDATA:tmp, TEMP:tmp, TMP:tmp}, http: `http://127.0.0.1:${port}`, tmp }
 }
 
 export async function mcp(cmd, args, env) {
