@@ -209,6 +209,13 @@ node bench/score.mjs
 
 </details>
 
+## Safety and transparency
+
+- **Visible actions:** Controlled pages show a `[BP]` title marker, a live pointer with action labels, target highlight and click ripple so you can follow every step.
+- **No secret leaks:** `snapshot` omits `input[type=password]` values and redacts sensitive fields.
+- **Tab ownership:** Blood Pilot only acts on tabs it opened or was explicitly attached to, and refuses to close tabs it did not open.
+- **Local by default:** Zero telemetry; login, payment and CAPTCHA gates stay with the user.
+
 ## Verify the build
 
 Pull requests run independent [merge checks](CONTRIBUTING.md#merge-requirements) for source files, workflows, the Windows build, browser behavior, protocol handling and the packaged executable.
