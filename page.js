@@ -415,7 +415,7 @@ async (s,id,base)=>{
     const at=()=>{const o=origin(f,f.getBoundingClientRect());return [o.left+f.clientLeft+parseFloat(css.paddingLeft)+s.x,o.top+f.clientTop+parseFloat(css.paddingTop)+s.y]}
     let [x,y]=at()
     if(y<0||y>innerHeight||x<0||x>innerWidth){scrollBy({left:x<0||x>innerWidth?x-innerWidth/2:0,top:y-innerHeight/2,behavior:'instant'});[x,y]=at()}
-    await point(x,y,el)
+    await point(x,y,f)
     const {hit,onTarget}=probe(x,y,f)
     if(!onTarget)throw blocked(s.selector,hit)
     return json({x,y})
