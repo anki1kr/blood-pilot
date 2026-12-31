@@ -388,7 +388,8 @@ pub fn main() -> u8 fails { std.sys.IoError, std.sys.Nonzero, std.Malformed, Not
                             }
                         }
                     }
-                    if (ok_all && urls.len() > 0) {
+                    // A failure changes the exit status, never which later rows are emitted.
+                    if (urls.len() > 0) {
                         if (!(read_pages(fast, fast_kind.clone(), b_sel.clone(), b_attr.clone(), urls, jobs.clone())?)) { ok_all = false }
                     }
                     return if (ok_all) { 0u8 } else { 1u8 }

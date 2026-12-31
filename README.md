@@ -211,6 +211,8 @@ node bench/score.mjs
 
 ## Verify the build
 
+Pull requests run independent [merge checks](CONTRIBUTING.md#merge-requirements) for source files, workflows, the Windows build, browser behavior, protocol handling and the packaged executable.
+
 Run `python verify.py` for local integration checks. With an MCP-enabled Blood Browser, `node bench/native-check.mjs` also tests navigation, filtered observations, clicks and extraction on a public demo catalog.
 
 [Command and plan reference](REFERENCE.md) · [MIT license](LICENSE)

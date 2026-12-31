@@ -3,6 +3,8 @@ on:
   push:
     branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  merge_group:
   workflow_dispatch:
     inputs:
       draft_tag:
@@ -18,16 +20,39 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  verify:
-    runs-on: windows-2025
-    timeout-minutes: 20
+  static:
+    name: Check ${{ matrix.area }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        area: [privacy, docs, syntax]
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
           fetch-depth: 0
-      - name: Check documentation, JavaScript and package boundaries
-        run: python .github/check.py
+      - run: python3 .github/check.py "${{ matrix.area }}"
+
+  workflow:
+    name: Workflow lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.9
+
+  build:
+    name: Windows build
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
       - name: Fetch pinned Windows tools
         shell: pwsh
         run: |
@@ -46,21 +71,96 @@ jobs:
           node build.cjs
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           & "$env:RUNNER_TEMP/blood/bin/blood.exe" build --release --opt 3 -o blood-pilot.exe
-      - name: Test against isolated Chrome
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: windows-test-binaries
+          path: |
+            blood-pilot.exe
+            blood-browser.exe
+          if-no-files-found: error
+          retention-days: 1
+
+  browser:
+    name: Test ${{ matrix.suite }}
+    needs: build
+    runs-on: windows-2025
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [integration, controls, navigation, frames, recovery, batch, native, protocol]
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: windows-test-binaries
+      - name: Run isolated suite
         env:
           PYTHONUTF8: '1'
-        run: python -u verify.py
-      - name: Package verified CLI
-        if: github.event_name != 'pull_request'
+          SUITE: ${{ matrix.suite }}
         run: |
-          $zip = "blood-pilot-windows-x64.zip"
-          python -m zipfile -c $zip blood-pilot.exe LICENSE sample.json README.md REFERENCE.md CONTRIBUTING.md assets skills
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  $zip" | Set-Content "$zip.sha256" -Encoding ascii
-          "Verified Windows CLI SHA-256: $hash" >> $env:GITHUB_STEP_SUMMARY
+          if ($env:SUITE -eq 'integration') {
+            python -u verify.py
+          } else {
+            node "tests/$env:SUITE.mjs"
+          }
+          exit $LASTEXITCODE
+
+  archive:
+    name: ZIP integrity
+    needs: build
+    runs-on: windows-2025
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: windows-test-binaries
+      - run: python .github/package.py
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
-        if: github.event_name != 'pull_request'
+        with:
+          name: checked-package
+          path: |
+            tmp/blood-pilot-windows-x64.zip
+            tmp/blood-pilot-windows-x64.zip.sha256
+          if-no-files-found: error
+          retention-days: 1
+
+  gate:
+    name: Merge gate
+    needs: [static, workflow, build, browser, archive]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Require every job to succeed
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          python3 - <<'PY'
+          import json, os, sys
+          jobs = json.loads(os.environ['RESULTS'])
+          for name, job in jobs.items():
+              print(name, job['result'])
+          required = {'static', 'workflow', 'build', 'browser', 'archive'}
+          sys.exit(set(jobs) != required or any(j['result'] != 'success' for j in jobs.values()))
+          PY
+
+  distribute:
+    needs: gate
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: checked-package
+      - run: sha256sum -c blood-pilot-windows-x64.zip.sha256
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: blood-pilot-windows-x64
           path: |
@@ -70,7 +170,7 @@ jobs:
           retention-days: 14
 
   draft:
-    needs: verify
+    needs: distribute
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.draft_tag != ''
     runs-on: ubuntu-latest
     timeout-minutes: 5
