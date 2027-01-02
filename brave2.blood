@@ -1,0 +1,229 @@
+namespace blood_agent
+
+// A second Brave, apart from the owner's one. `task brave2 plan.json` starts it headless in its own profile
+// folder, runs the plan there and closes the one process it started. `brave2 login` opens it on screen once,
+// so the owner can sign in himself. `brave2 stop PID` closes one process, and only if it is a brave2 process.
+// Processes are never matched by name: a pid counts only when its command line names this profile folder.
+
+fn brave2_profile() -> str needs { std.sys.Env } fails { NotFound } {
+    let local = std.os.env("LOCALAPPDATA")?
+    "${local}\\blood-pilot\\brave2\\profile"
+}
+
+// BLOOD_PILOT_BRAVE_EXE names another Chromium browser (the checks use headless Chrome this way)
+fn brave_exe() -> str needs { std.sys.Env } fails { NotFound } {
+    let over = std.os.env("BLOOD_PILOT_BRAVE_EXE") ?? ""
+    if (over.len() > 0) { return over }
+    let local = std.os.env("LOCALAPPDATA")?
+    "${local}\\BraveSoftware\\Brave-Browser\\Application\\brave.exe"
+}
+
+// a path goes into a PowerShell string, so a quote in it is refused
+fn safe_path(p: str) -> str fails { std.sys.IoError } {
+    if (p.contains("'") || p.contains("\"")) { fail std.sys.io(.Other { code: 0 }, "Path with a quote is refused") }
+    p.clone()
+}
+
+fn powershell(script: str) -> str needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero, NotFound } {
+    let win = std.os.env("SystemRoot")?
+    let cmd = Vec.new<str>()
+    cmd.push("-NoProfile")
+    cmd.push("-NonInteractive")
+    cmd.push("-Command")
+    cmd.push(script.clone())
+    let out = std.sys.Process.run(std.sys.Command {
+        program: "${win}/System32/WindowsPowerShell/v1.0/powershell.exe", args: move cmd, cwd: ".",
+        stdout: std.sys.Stream.Capture, stderr: std.sys.Stream.Inherit, timeout_ns: 0,
+    })?
+    out.stdout.trim().clone()
+}
+
+// starts brave.exe on its own profile; returns the process id Windows gave it
+fn start_brave2(exe: str, ud: str, headless: bool, url: str) -> u64 needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero, NotFound } {
+    let exe_ok = safe_path(exe)?
+    let ud_ok = safe_path(ud)?
+    let mode = if (headless) { "'--headless=new', " } else { "" }
+    let script = "$$p = Start-Process -FilePath '${exe_ok}' -PassThru -ArgumentList @(${mode}'--user-data-dir=${ud_ok}', '--remote-debugging-port=0', '--remote-debugging-address=127.0.0.1', '--no-first-run', '--no-default-browser-check', '--disable-background-networking', '${url}'); $$p.Id"
+    let pid = std.num.parse_u64(powershell(script)?) ?? 0
+    if (pid == 0) { fail std.sys.io(.Other { code: 0 }, "Brave 2 did not start") }
+    pid
+}
+
+// the debugging port Brave 2 writes into its profile; waits up to 30 s
+fn wait_devtools(ud: str) -> (u16, str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, NotFound } {
+    let file = "${ud}\\DevToolsActivePort"
+    for _i in 0..300 {
+        if ((std.sys.Fs.exists(file) ?? false) && (std.sys.Fs.read_text(file) ?? "").contains("/devtools/browser/")) {
+            return devtools_endpoint(file)?
+        }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    fail std.sys.io(.TimedOut, "Brave 2 did not open its debugging port")
+}
+
+// true only for the browser executable this tool starts, with a command line that names this profile folder
+fn brave2_owns(pid: u64, ud: str, exe: str) -> bool needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero, NotFound } {
+    let ud_ok = safe_path(ud)?
+    let exe_ok = safe_path(exe)?
+    let script = "$$p = Get-CimInstance Win32_Process -Filter 'ProcessId=${pid}' -ErrorAction SilentlyContinue; if ($$p -and $$p.ExecutablePath -ieq '${exe_ok}' -and $$p.CommandLine -and $$p.CommandLine.Contains('${ud_ok}')) { 'yes' } else { 'no' }"
+    powershell(script)? == "yes"
+}
+
+fn brave2_alive(pid: u64) -> bool needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero, NotFound } {
+    powershell("if (Get-Process -Id ${pid} -ErrorAction SilentlyContinue) { 'alive' } else { 'gone' }")? == "alive"
+}
+
+// Closes the process this tool started. First Browser.close over its own debugging port, so the cookies are saved;
+// then, if that pid still runs and still names the profile, taskkill of that pid's tree only. "" when it is gone.
+fn close_brave2(pid: u64, ud: str, exe: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.sys.Nonzero, NotFound } {
+    let owned = brave2_owns(pid, ud.clone(), exe.clone())?
+    if (!owned) { return "Refused: process ${pid} is not a blood-pilot brave2 process" }
+    let file = "${ud}\\DevToolsActivePort"
+    if (std.sys.Fs.exists(file.clone()) ?? false) {
+        try_browser_close(file)
+    }
+    let n: u64 = 0
+    while (n < 60 && brave2_alive(pid)?) {
+        std.sys.Clock.sleep(std.time.millis(250))
+        n += 1
+    }
+    if (brave2_alive(pid)? && brave2_owns(pid, ud.clone(), exe.clone())?) {
+        let win = std.os.env("SystemRoot")?
+        let cmd = Vec.new<str>()
+        cmd.push("/PID")
+        cmd.push("${pid}")
+        cmd.push("/T")
+        cmd.push("/F")
+        let _killed = std.sys.Process.run(std.sys.Command {
+            program: "${win}/System32/taskkill.exe", args: move cmd, cwd: ".",
+            stdout: std.sys.Stream.Capture, stderr: std.sys.Stream.Capture, timeout_ns: 0,
+        })?
+        std.sys.Clock.sleep(std.time.millis(500))
+    }
+    if (brave2_alive(pid)?) { return "Brave 2 (pid ${pid}) is still running" }
+    ""
+}
+
+// Browser.close on the debugging port Brave 2 wrote; no reply is awaited, the browser closes the socket itself
+fn try_browser_close(file: str) -> bool needs { std.sys.Fs, std.sys.Net, std.tasks.Tasks, std.sys.Stdio } {
+    let sent = true
+    try {
+        let (port, path) = devtools_endpoint(file)?
+        send_close(port, path)?
+    } catch {
+        _ => {
+            sent = false
+            std.sys.Stdio.eprintln("Brave 2: the graceful close did not go through")
+        },
+    }
+    sent
+}
+
+fn send_close(port: u16, path: str) -> () needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
+    let (fd, _rx) = ws_connect(port, path, 5000)?
+    defer std.sys.Net.close_quiet(move fd)
+    let payload = "{\"id\":1,\"method\":\"Browser.close\"}"
+    ws_send_masked(fd, 1, std.bytes.of_str(payload).view_of())?
+}
+
+// the plan on Brave 2; the tab it opened at start is closed after the plan
+fn plan_on_brave2(ud: str, plan: str, opens: u64, mut out: Vec<str>) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, std.json.Bad, NotFound } {
+    let (port, path) = wait_devtools(ud)?
+    let (fd, rx) = ws_connect(port, path, 20000)?
+    defer std.sys.Net.close_quiet(move fd)
+    let steps = std.json.Value.parse(plan)?
+    let s = Session {
+        rx: move rx,
+        owned: Vec.new<str>(),
+        marker: "blood-agent-brave2",
+        brave: false,
+        persistent: false,
+        agent: false,
+        headless: true,
+        notes: Vec.new<str>(),
+        before: Vec.new<str>(),
+        frames: Vec.new<Frame>(),
+        spans: Vec.new<Span>(),
+        inflight: Vec.new<str>(),
+        heard: Vec.new<str>(),
+    }
+    let initial = page_ids(fd, mut s)?
+    let err = run_plan(fd, mut s, steps, opens, false, mut out)
+    for k in 0..initial.len() { close_tab(fd, mut s, initial[k].clone()) }
+    err
+}
+
+// `task brave2 plan.json`: start, use, close
+pub fn run_brave2(plan: str, opens: u64) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.sys.Nonzero, NotFound } {
+    let ud = brave2_profile()?
+    let exe = brave_exe()?
+    std.sys.Fs.make_dir_all(ud.clone())?
+    let stale = "${ud}\\DevToolsActivePort"
+    if (std.sys.Fs.exists(stale.clone()) ?? false) { std.sys.Fs.remove(stale)? }
+    let pid = start_brave2(exe, ud.clone(), true, "about:blank")?
+    std.sys.Stdio.eprintln("brave2 pid ${pid}")
+    let out = Vec.new<str>()
+    let err = plan_on_brave2(ud.clone(), plan, opens, mut out) catch {
+        _ => {
+            std.sys.Stdio.eprintln("Brave 2 did not answer")
+            "Brave 2 did not answer"
+        },
+    }
+    let stopped = close_brave2(pid, ud.clone(), exe.clone()) catch {
+        _ => {
+            std.sys.Stdio.eprintln("Brave 2 could not be checked")
+            "Brave 2 could not be checked"
+        },
+    }
+    for i in 0..out.len() { std.sys.Stdio.write_out("${out[i]}\n")? }
+    if (stopped.len() > 0) {
+        std.sys.Stdio.eprintln(stopped)
+        return 1
+    }
+    if (err.len() > 0) {
+        std.sys.Stdio.eprintln(err)
+        return 1
+    }
+    0
+}
+
+// `brave2 login`: a visible Brave 2 for the owner to sign in once; Enter closes that window only
+pub fn brave2_login() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.sys.Nonzero, NotFound } {
+    let ud = brave2_profile()?
+    let exe = brave_exe()?
+    std.sys.Fs.make_dir_all(ud.clone())?
+    let pid = start_brave2(exe, ud.clone(), false, "https://www.instagram.com/accounts/login/")?
+    std.sys.Stdio.eprintln("brave2 pid ${pid}: sign in to Instagram in the window that opened, then press Enter here. Only that window is closed.")
+    let line = std.bytes.Bytes.with_capacity(256)
+    let _read = std.sys.Stdio.read_in(mut line)?
+    let stopped = close_brave2(pid, ud.clone(), exe.clone()) catch {
+        _ => {
+            std.sys.Stdio.eprintln("Brave 2 could not be checked")
+            "Brave 2 could not be checked"
+        },
+    }
+    if (stopped.len() > 0) {
+        std.sys.Stdio.eprintln(stopped)
+        return 1
+    }
+    std.sys.Stdio.eprintln("Brave 2 closed. The sign-in stays in its profile folder.")
+    0
+}
+
+// `brave2 stop PID`: closes one process, if it is a brave2 process
+pub fn brave2_stop(pid: u64) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { NotFound, std.sys.IoError } {
+    let ud = brave2_profile()?
+    let exe = brave_exe()?
+    let stopped = close_brave2(pid, ud, exe) catch {
+        _ => {
+            std.sys.Stdio.eprintln("Brave 2 could not be checked")
+            "Brave 2 could not be checked"
+        },
+    }
+    if (stopped.len() > 0) {
+        std.sys.Stdio.eprintln(stopped)
+        return 1
+    }
+    std.sys.Stdio.write_out("closed pid ${pid}\n")?
+    0
+}

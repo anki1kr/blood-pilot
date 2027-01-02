@@ -6,7 +6,7 @@
 
 **Drive a browser from PowerShell or an AI agent.** Read a catalog, fill a form and return the result as text. Blood Pilot is a Windows CLI and MCP server written in [Blood](https://github.com/anomalyco/blood). Chrome, Brave or Blood Browser loads the page.
 
-[Build](#build) · [Try a workflow](#try-a-workflow) · [Connect an agent](#connect-an-agent) · [Performance](#performance) · [Command reference](REFERENCE.md)
+[Start here](#start-here) · [Build](#build) · [Try a workflow](#try-a-workflow) · [Connect an agent](#connect-an-agent) · [Performance](#performance) · [Command reference](REFERENCE.md)
 
 ```powershell
 blood-pilot scrape https://books.toscrape.com/ h1
@@ -14,6 +14,30 @@ blood-pilot scrape https://books.toscrape.com/ h1
 ```json
 {"items":["All products"]}
 ```
+
+## Start here
+
+Paste this into your AI agent (Claude Code, Codex or any agent that can run PowerShell):
+
+```text
+Set up Blood Pilot from https://github.com/anki1kr/blood-pilot on this Windows PC.
+Read AGENTS.md in that repository first and follow it. Tell me before you install anything.
+Finish by running: blood-pilot scrape https://books.toscrape.com/ h1
+It must print {"items":["All products"]}.
+```
+
+| Only you can do | Why |
+| --- | --- |
+| Sign in to GitHub in your browser | GitHub gives the ready-made build only to signed-in accounts. A free account is enough. |
+| Approve Brave's remote debugging prompt | Only if you want the agent to work in the Brave you have open. |
+| Sign in to websites, pay, solve a CAPTCHA | Blood Pilot stops there and leaves it to you. |
+
+### What you need
+
+- Windows 10 or 11, 64-bit, and an internet connection. Administrator rights are not needed for the program itself.
+- Google Chrome for separate browser runs, or Brave for your own open browser.
+- The program is one file of about 1.3 MB. It is free and has no account of its own.
+- Only to build it yourself: the Blood compiler 0.0.28 and Node.js 22.4 or newer.
 
 ## See it work
 
@@ -125,6 +149,26 @@ Use `blood-pilot session stop` when you finish. For a specific open URL, use `us
 
 </details>
 
+<details>
+<summary><strong>Run one job in a second Brave that never touches yours</strong></summary>
+
+`task brave2` starts a second Brave in its own profile folder, runs the plan there and closes that browser when the plan ends. Your open Brave, its tabs and its focus stay as they are. The second Brave runs headless and its debugging port listens on `127.0.0.1` only.
+
+```powershell
+[IO.File]::WriteAllText("$PWD\second.json", '[{"op":"new","url":"https://example.com/"},{"op":"metadata"}]')
+blood-pilot task brave2 second.json
+```
+
+Nothing is copied from your own profile: the second Brave starts signed out everywhere. For a site that needs an account, sign in once yourself:
+
+```powershell
+blood-pilot brave2 login
+```
+
+A window opens on the Instagram sign-in page. Sign in there, then press Enter in the terminal: only that window closes and the sign-in stays in its profile folder. If a run stops early, its pid is on stderr as `brave2 pid N`. `blood-pilot brave2 stop N` closes it and refuses any process that is not a brave2 process.
+
+</details>
+
 ## Connect an agent
 
 Choose one stdio server command in your MCP client. The [agent skill](skills/blood-pilot/SKILL.md) explains how to select a mode.
@@ -208,6 +252,13 @@ node bench/score.mjs
 [Earlier benchmarks](bench/HISTORY.md) · [Agent task methodology](bench/README.md)
 
 </details>
+
+## Safety and transparency
+
+- **Visible actions:** Controlled pages show a `[BP]` title marker, a live pointer with action labels, target highlight and click ripple so you can follow every step.
+- **No secret leaks:** `snapshot` omits `input[type=password]` values and redacts sensitive fields.
+- **Tab ownership:** Blood Pilot only acts on tabs it opened or was explicitly attached to, and refuses to close tabs it did not open. `task brave2` closes only the browser process it started, found by executable path and profile folder.
+- **Local by default:** Zero telemetry; login, payment and CAPTCHA gates stay with the user.
 
 ## Verify the build
 

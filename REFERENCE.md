@@ -8,7 +8,8 @@ Both humans and AI agents share the same workflow:
 
 - **Isolated headless mode:** `blood-pilot markdown|read|scrape|images|links|tables|metadata|screenshot|pdf|eval <url>` and `batch <urls.txt> <op>` run through the `blood-browser` fast-path (or fall back automatically to isolated headless Chrome, temp profile deleted on exit).
 - **Live Brave control:** `blood-pilot task brave <plan.json>` connects once through a persistent local bridge (`blood-pilot session status` / `session stop`) so your running Brave (`brave://inspect/#remote-debugging`) stays attached across commands while leaving your other tabs untouched. First-time approval waits up to **120 seconds** and prints a stderr hint before opening the socket.
-- **Visible cursor, status pill, and safety gate:** Controlled tabs show a `[BP]` title prefix, a top-right `Blood Pilot` status pill, and a labeled pointer (`↖ Label`) that moves to the target center and checks `document.elementFromPoint` before dispatching `click`, `fill`, or `hover`. Blocked or disabled elements fail with the real JS error message (`Error: Blocked or moved target`).
+- **Second Brave for one job (`task brave2`):** starts a second, separate Brave in its own profile folder (`%LOCALAPPDATA%\blood-pilot\brave2\profile`), headless, with its own debugging port bound to `127.0.0.1`. It runs the plan, then closes only the browser process it started; your open Brave is never touched. It finds the process by its executable path and profile folder, never by name. Sign-in: nothing is copied from your own profile. You sign in once with `brave2 login` (a window opens; you sign in yourself; press Enter). Later runs reuse that profile. `brave2 stop PID` closes one brave2 process and refuses any other.
+- **Visible cursor and safety gate:** Controlled tabs show a `[BP]` title prefix and a labeled pointer (`↖ Label`) that moves to the target center and checks `document.elementFromPoint` before dispatching `click`, `fill`, or `hover`. Blocked or disabled elements fail with the real JS error message (`Error: Blocked or moved target`).
 - **Tab ownership and active-tab attach:** Explicit `new` steps are tracked by target ID (capped at 3 open simultaneously, closed on failure). `use` matches an exact URL, and `active` (or `use` without `url`) attaches to whichever tab you currently have focused in Brave.
 
 ### Which engine reads a page
@@ -127,6 +128,11 @@ blood-pilot task brave my-plan.json
 blood-pilot session status
 blood-pilot session stop
 
+# Second Brave for one job: starts, runs the plan, closes its own browser
+blood-pilot task brave2 my-plan.json
+blood-pilot brave2 login            # once: visible window, you sign in, press Enter
+blood-pilot brave2 stop 12345       # close one brave2 process by pid (refuses others)
+
 # MCP server over stdio (live Brave, or a debugging port)
 blood-pilot mcp
 blood-pilot mcp 9222
@@ -135,6 +141,7 @@ blood-pilot mcp blood
 # Optional env vars
 $env:BLOOD_PILOT_JOBS = "16"        # 1..64 parallel pages for batch fast-path
 $env:BLOOD_PILOT_ENGINE = "chrome"  # force Chrome CDP instead of blood-browser fast-path
+$env:BLOOD_PILOT_BRAVE_EXE = "C:\path\to\chrome.exe"  # browser for task brave2 (default: Brave under LOCALAPPDATA)
 ```
 
 ## Plan format

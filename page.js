@@ -317,31 +317,78 @@ async (s,id,base)=>{
     }
     return {left,top}
   }
-  async function point(x,y){
-    const waitMs=s.fast?0:(s.delay??360)
+  function ensureOverlayStyle(){
+    if(document.getElementById(id+'-style'))return
+    const st=document.createElement('style')
+    st.id=id+'-style'
+    st.textContent='@keyframes bp-ripple{0%{transform:translate(-50%,-50%) scale(.35);opacity:.85}100%{transform:translate(-50%,-50%) scale(2.1);opacity:0}}@keyframes bp-press{0%{transform:scale(1)}45%{transform:scale(.84)}100%{transform:scale(1)}}@keyframes bp-glow{0%{opacity:1;transform:scale(1)}100%{opacity:0;transform:scale(1.03)}}'
+    ;(document.head||document.documentElement).append(st)
+  }
+  function highlight(targetEl){
+    if(!targetEl?.getBoundingClientRect)return
+    const r=origin(targetEl,targetEl.getBoundingClientRect()),box=targetEl.getBoundingClientRect()
+    if(box.width<=0||box.height<=0)return
+    const glow=document.createElement('div')
+    glow.setAttribute('aria-hidden','true')
+    glow.style.cssText='position:fixed;left:'+r.left+'px;top:'+r.top+'px;width:'+box.width+'px;height:'+box.height+'px;border-radius:8px;border:1.5px solid rgba(255,255,255,.6);background:rgba(255,255,255,.06);pointer-events:none;z-index:2147483646;animation:bp-glow .28s ease-out forwards'
+    document.documentElement.append(glow)
+    const done=()=>glow.remove()
+    glow.addEventListener('animationend',done,{once:true})
+    setTimeout(done,340)
+  }
+  function ripple(px,py){
+    ensureOverlayStyle()
+    const ring=document.createElement('div')
+    ring.setAttribute('aria-hidden','true')
+    ring.style.cssText='position:fixed;left:'+px+'px;top:'+py+'px;width:24px;height:24px;border-radius:999px;border:2px solid #e63946;background:rgba(230,57,70,.16);pointer-events:none;z-index:2147483647;animation:bp-ripple .34s cubic-bezier(.22,1,.36,1) forwards'
+    document.documentElement.append(ring)
+    const done=()=>ring.remove()
+    ring.addEventListener('animationend',done,{once:true})
+    setTimeout(done,420)
+  }
+  async function point(x,y,targetEl){
+    const waitMs=s.fast?0:(s.delay??150)
     if(waitMs<=0)return
-    let pill=document.getElementById(id+'-pill')
-    if(!pill){
-      pill=document.createElement('div')
-      pill.id=id+'-pill'
-      pill.setAttribute('aria-hidden','true')
-      pill.style.cssText='position:fixed;top:12px;right:12px;pointer-events:none;z-index:2147483647;background:#0d1321;color:#f8fafc;border:1px solid #e63946;font:600 12px system-ui;padding:5px 10px;border-radius:999px;box-shadow:0 4px 12px rgba(0,0,0,.35)'
-      document.documentElement.append(pill)
-    }
-    pill.textContent='Blood Pilot \u2022 '+(s.label||s.op)
+    ensureOverlayStyle()
     let cursor=document.getElementById(id)
     if(!cursor){
       cursor=document.createElement('div')
       cursor.id=id
       cursor.setAttribute('aria-hidden','true')
-      cursor.style.cssText='position:fixed;left:50%;top:50%;pointer-events:none;z-index:2147483647;transition:left .28s,top .28s;background:#142744;color:white;font:600 14px system-ui;padding:5px 10px;border-radius:0 8px 8px'
+      cursor.style.cssText='position:fixed;left:50%;top:50%;pointer-events:none;z-index:2147483647;transition:left .16s cubic-bezier(.22,1,.36,1),top .16s cubic-bezier(.22,1,.36,1);filter:drop-shadow(0 5px 12px rgba(0,0,0,.42))'
+      const svg=document.createElementNS('http://www.w3.org/2000/svg','svg')
+      svg.setAttribute('width','28')
+      svg.setAttribute('height','28')
+      svg.setAttribute('viewBox','0 0 24 24')
+      svg.style.cssText='display:block;transform-origin:3px 3px'
+      const path=document.createElementNS('http://www.w3.org/2000/svg','path')
+      path.setAttribute('d','M4 3L19.5 12.2C20.2 12.6 20 13.7 19.2 13.9L12.4 15.1L8.8 20.6C8.3 21.3 7.2 21.1 7 20.3L4 3Z')
+      path.setAttribute('fill','#0f172a')
+      path.setAttribute('stroke','#ffffff')
+      path.setAttribute('stroke-width','2.2')
+      path.setAttribute('stroke-linecap','round')
+      path.setAttribute('stroke-linejoin','round')
+      svg.append(path)
+      const tag=document.createElement('div')
+      tag.className='bp-tag'
+      tag.style.cssText='position:absolute;left:20px;top:20px;white-space:nowrap;background:rgba(15,23,42,.92);backdrop-filter:blur(6px);color:#f8fafc;border:1px solid rgba(255,255,255,.22);font:600 11px/1.1 system-ui;padding:4px 8px;border-radius:999px;box-shadow:0 4px 12px rgba(0,0,0,.35)'
+      cursor.append(svg,tag)
       document.documentElement.append(cursor)
       cursor.getBoundingClientRect()
     }
-    cursor.textContent='\u2196 '+(s.label||s.op)
+    const tag=cursor.querySelector('.bp-tag')
+    if(tag)tag.textContent=s.label||s.op
     cursor.style.left=x+'px'
     cursor.style.top=y+'px'
     await sleep(waitMs)
+    const svg=cursor.querySelector('svg')
+    if(svg){
+      svg.style.animation='none'
+      svg.getBoundingClientRect()
+      svg.style.animation='bp-press .18s ease-out'
+    }
+    ripple(x,y)
+    highlight(targetEl)
   }
   // what a real click at that point would land on, through shadow roots and frames
   function probe(px,py,el){
@@ -368,7 +415,7 @@ async (s,id,base)=>{
     const at=()=>{const o=origin(f,f.getBoundingClientRect());return [o.left+f.clientLeft+parseFloat(css.paddingLeft)+s.x,o.top+f.clientTop+parseFloat(css.paddingTop)+s.y]}
     let [x,y]=at()
     if(y<0||y>innerHeight||x<0||x>innerWidth){scrollBy({left:x<0||x>innerWidth?x-innerWidth/2:0,top:y-innerHeight/2,behavior:'instant'});[x,y]=at()}
-    await point(x,y)
+    await point(x,y,f)
     const {hit,onTarget}=probe(x,y,f)
     if(!onTarget)throw blocked(s.selector,hit)
     return json({x,y})
@@ -412,7 +459,7 @@ async (s,id,base)=>{
     const box=el.getClientRects()[0]||el.getBoundingClientRect()
     const {left,top}=origin(el,box)
     x=left+box.width/2;y=top+box.height/2
-    await point(x,y)
+    await point(x,y,el)
     ;({hit,onTarget}=probe(x,y,el))
     // a sticky bar or footer often hides only part of a control: use the part a person can still click
     for(const [fx,fy] of [[.5,.08],[.5,.92],[.08,.5],[.92,.5]]){
@@ -421,7 +468,7 @@ async (s,id,base)=>{
       if(probe(px,py,el).onTarget){
         onTarget=true;x=px;y=py
         const cursor=document.getElementById(id)
-        if(cursor){cursor.style.left=x+'px';cursor.style.top=y+'px'}
+        if(cursor){cursor.style.left=x+'px';cursor.style.top=y+'px';ripple(x,y)}
       }
     }
     if(el.isConnected&&onTarget||Date.now()-from>=1500)break
