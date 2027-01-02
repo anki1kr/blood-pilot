@@ -1,4 +1,4 @@
-﻿import json, os, pathlib, re, subprocess, tempfile, time, urllib.request
+﻿import json, os, pathlib, re, subprocess, sys, tempfile, time, urllib.request
 import socket
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread, Timer
@@ -229,7 +229,7 @@ try:
     assert 'connection lost' in run([dict(op='text')],False)
     assert run([dict(op='eval',expression='location.pathname')])=='/phone'
     # Check the cursor during the plan, before run_plan clears its marks.
-    cursor = dict(op='eval', expression="document.querySelector('[id$=-pill]') ? 'shown' : 'hidden'")
+    cursor = dict(op='eval', expression="[...document.documentElement.children].some(e => e.id.startsWith('blood-agent') && !e.id.endsWith('-style')) ? 'shown' : 'hidden'")
     for options, expected in [({}, 'hidden'), ({'fast': False}, 'shown'), ({'delay': 10}, 'shown')]:
         assert run([dict(op='click', selector='p', **options), cursor]) == expected, options
     print('PASS: numeric headless MCP cursor default and overrides')
@@ -275,6 +275,29 @@ try:
     cap.cancel()
     print('PASS: mcp handshake, @ref across calls, unicode, clean exit')
     print('PASS: extraction, existing tab, snapshot, fill, pointer at click, 1 kept, 25 opened / 24 closed, failure cleanup, original tabs preserved')
+    # brave2: the second browser is started and closed by pid; brave2 stop refuses any process it did not start
+    brave2=str(pathlib.Path(__file__).with_name('blood-pilot.exe'))
+    env2={**env,'BLOOD_PILOT_BRAVE_EXE':r'C:\Program Files\Google\Chrome\Application\chrome.exe','LOCALAPPDATA':str(root)}
+    sentinel=subprocess.Popen([sys.executable,'-c','import time; time.sleep(120)'])
+    try:
+        r=subprocess.run([brave2,'brave2','stop',str(sentinel.pid)],env=env2,capture_output=True,text=True,timeout=60)
+        assert r.returncode==1 and 'Refused' in r.stderr,(r.returncode,r.stderr)
+        assert sentinel.poll() is None,'brave2 stop closed a process it did not start'
+    finally:
+        sentinel.kill()
+    print('PASS: brave2 stop refuses a process that is not the browser it started')
+    plan=root/'brave2.json'
+    plan.write_text(json.dumps([dict(op='new',url=url+'report'),dict(op='text')]),encoding='utf-8')
+    r=subprocess.run([brave2,'task','brave2',str(plan)],env=env2,capture_output=True,text=True,timeout=120)
+    assert r.returncode==0 and 'R-77' in r.stdout,(r.returncode,r.stdout,r.stderr)
+    pid=re.search(r'brave2 pid (\d+)',r.stderr).group(1)
+    assert pid not in subprocess.run(['tasklist','/FI','PID eq '+pid,'/NH'],capture_output=True,text=True).stdout,'brave2 still running after the plan'
+    plan.write_text(json.dumps([dict(op='new',url=url+'report'),dict(op='click',selector='#nothere')]),encoding='utf-8')
+    r=subprocess.run([brave2,'task','brave2',str(plan)],env=env2,capture_output=True,text=True,timeout=120)
+    assert r.returncode==1,(r.returncode,r.stdout,r.stderr)
+    pid=re.search(r'brave2 pid (\d+)',r.stderr).group(1)
+    assert pid not in subprocess.run(['tasklist','/FI','PID eq '+pid,'/NH'],capture_output=True,text=True).stdout,'brave2 still running after a failed plan'
+    print('PASS: task brave2 runs a plan in its own browser and closes that browser, also after a failed step')
 finally:
     if 'mcp' in globals(): mcp.kill()
     subprocess.run([str(pathlib.Path(__file__).with_name('blood-pilot.exe')),'session','stop'],env=env,timeout=30)

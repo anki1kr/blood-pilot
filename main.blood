@@ -275,7 +275,7 @@ pub fn main() -> u8 fails { std.sys.IoError, std.sys.Nonzero, std.Malformed, Not
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let args = std.os.args()
         if (args.len() == 0 || args[0] == "help" || args[0] == "--help") {
-            std.sys.Stdio.write_out("Blood Pilot | read|markdown|html|links|images|tables|metadata|snapshot|errors URL [CSS] | scrape URL CSS [attr] | screenshot URL out.png [390x844] [full] | pdf URL out.pdf | eval URL JS | batch urls.txt op [CSS] [attr] | run plan.json | task brave|PORT plan.json | session status|stop | mcp [brave|PORT|blood]\n")?
+            std.sys.Stdio.write_out("Blood Pilot | read|markdown|html|links|images|tables|metadata|snapshot|errors URL [CSS] | scrape URL CSS [attr] | screenshot URL out.png [390x844] [full] | pdf URL out.pdf | eval URL JS | batch urls.txt op [CSS] [attr] | run plan.json | task brave|brave2|PORT plan.json | brave2 login|stop PID | session status|stop | mcp [brave|PORT|blood]\n")?
             return 0
         }
         let op = args[0]
@@ -285,6 +285,12 @@ pub fn main() -> u8 fails { std.sys.IoError, std.sys.Nonzero, std.Malformed, Not
             return 0
         }
         if (op == "serve" && args.len() == 1) { return serve_bridge()? }
+        if (op == "brave2") {
+            if (args.len() == 2 && args[1] == "login") { return brave2_login()? }
+            if (args.len() == 3 && args[1] == "stop") { return brave2_stop(std.num.parse_u64(args[2]) ?? 0)? }
+            std.sys.Stdio.eprintln("Usage: brave2 login | brave2 stop PID")
+            return 2
+        }
         if (op == "session" && args.len() == 2 && (args[1] == "stop" || args[1] == "status")) {
             let tmp = std.os.env("TEMP")?
             let state_path = "${tmp}\\blood-pilot-brave.json"
@@ -313,7 +319,7 @@ pub fn main() -> u8 fails { std.sys.IoError, std.sys.Nonzero, std.Malformed, Not
         }
         let attached = op == "task"
         let address = if (attached && args.len() == 3) { args[1].clone() } else { "fresh" }
-        if (attached && (address != "brave" && (std.num.parse_u64(address) ?? 0) == 0)) { return 2 }
+        if (attached && (address != "brave" && address != "brave2" && (std.num.parse_u64(address) ?? 0) == 0)) { return 2 }
         let bb_op = fast_op(op)
         let jobs = fast_jobs()
         if ((op == "screenshot" || op == "pdf") && args.len() == 3 && valid_url(args[1])) {
@@ -453,6 +459,7 @@ pub fn main() -> u8 fails { std.sys.IoError, std.sys.Nonzero, std.Malformed, Not
             return 2
         }
         let opens = count_new(steps)
+        if (attached && address == "brave2") { return run_brave2(plan, opens)? }
         if (attached && address == "brave") {
             let tmp_b = std.os.env("TEMP")?
             let state_b = "${tmp_b}\\blood-pilot-brave.json"

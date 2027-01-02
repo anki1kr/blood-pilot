@@ -1,0 +1,11 @@
+namespace blood_agent
+
+// a path with a quote would break out of the PowerShell string it is put in, so it is refused before any process call
+test "brave2 refuses a path with a quote" {
+    let refused = safe_path("C:\\Users\\x'; calc; '") catch { std.sys.IoError { .. } => "refused" }
+    assert refused == "refused"
+}
+
+test "brave2 keeps a plain profile path" {
+    assert safe_path("C:\\Users\\x\\AppData\\Local\\blood-pilot\\brave2\\profile")? == "C:\\Users\\x\\AppData\\Local\\blood-pilot\\brave2\\profile"
+}

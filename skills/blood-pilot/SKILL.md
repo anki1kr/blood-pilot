@@ -47,8 +47,9 @@ blood-pilot session stop
 - Use `active` (or `use` without `url`) to act on the user's currently focused tab in Brave.
 - Use `use` with an exact `url` to target a specific open tab.
 - `snapshot` returns the page as text with `@eN` controls and dropdown options; on long pages use `"find":"words|other"`. `wait` (`selector`, `text` or `ms`) for content that arrives later.
-- Controlled tabs show `[BP]` in the title, a top-right `Blood Pilot` status pill, and a labeled cursor (`↖ Label`) with `elementFromPoint` obstruction/disabled checks before `click`, `fill`, or `hover`.
+- Controlled tabs show `[BP]` in the title and a labeled cursor (`↖ Label`) with `elementFromPoint` obstruction/disabled checks before `click`, `fill`, or `hover`.
 - Supported ops: `new`, `use`, `active`, `goto`, `back`, `wait`, `read`, `text`, `markdown`, `html`, `links`, `images`, `tables`, `metadata`, `snapshot`, `scrape`, `click`, `fill`, `select`, `hover`, `press`, `scroll`, `eval`, `screenshot` (`path`, `full`), `viewport`, `errors` (page console); `upload`, `drag` (`selector`, `to`) and `close` (`task` and MCP only).
 - Phone check: `{"op":"new","url":"...","width":390,"height":844}` then `screenshot`; `viewport` changes the size later, and without `width` restores it.
 - Growing list: `{"op":"scroll","selector":".row","count":25}` scrolls until 25 rows exist; do not write a scroll loop.
 - `Bot check` in an error means the site asks for a human: say so, and offer `task brave`. Never bypass CAPTCHAs or log in for the user.
+- Work that must not touch the owner's open Brave: `blood-pilot task brave2 plan.json` (second Brave, own profile, headless, closes the browser it started). Its first sign-in is the owner's: `blood-pilot brave2 login`.

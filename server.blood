@@ -49,19 +49,24 @@ fn count_new(steps: std.json.Value) -> u64 {
     n
 }
 
+// port and path from the DevToolsActivePort file that Brave writes into its profile folder
+fn devtools_endpoint(file: str) -> (u16, str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, NotFound } {
+    let text = strip_bom(std.sys.Fs.read_text(file)?)
+    let cut = text.find("\n") catch { NotFound { .. } => { fail std.sys.io(.Other { code: 0 }, "Invalid debug endpoint") } }
+    let port = std.num.parse_u64(text[0..cut].trim()) ?? 0
+    let path = text[cut + 1..text.len()].trim().clone()
+    if (port == 0 || port > 65535 || !path.starts_with("/devtools/browser/") || path.contains(" ") || path.contains("\n")) {
+        fail std.sys.io(.Other { code: 0 }, "Invalid debug endpoint")
+    }
+    (port.to_u16(), move path)
+}
+
 fn browser_endpoint(target: str) -> (u16, str) needs { std.sys.Env, std.sys.Fs, std.sys.Net } fails { std.sys.IoError, std.Malformed, std.json.Bad, NotFound } {
     if (target == "brave") {
         let local = std.os.env("LOCALAPPDATA")?
         let file = "${local}\\BraveSoftware\\Brave-Browser\\User Data\\DevToolsActivePort"
         if (!(std.sys.Fs.exists(file) ?? false)) { return (9222u16, "/devtools/browser") }
-        let text = strip_bom(std.sys.Fs.read_text(file)?)
-        let cut = text.find("\n") catch { NotFound { .. } => { fail std.sys.io(.Other { code: 0 }, "Invalid debug endpoint") } }
-        let port = std.num.parse_u64(text[0..cut].trim()) ?? 0
-        let path = text[cut + 1..text.len()].trim().clone()
-        if (port == 0 || port > 65535 || !path.starts_with("/devtools/browser/") || path.contains(" ") || path.contains("\n")) {
-            fail std.sys.io(.Other { code: 0 }, "Invalid debug endpoint")
-        }
-        return (port.to_u16(), move path)
+        return devtools_endpoint(file)?
     }
     let port = std.num.parse_u64(target) ?? 0
     if (port == 0 || port > 65535) { fail std.sys.io(.Other { code: 0 }, "Expected brave or a port number") }
